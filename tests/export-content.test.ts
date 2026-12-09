@@ -72,6 +72,22 @@ const uploadConversation = conversation([
 ])
 
 describe('exportAllToHtml', () => {
+    it('keeps using the Markdown fallback for interactive replies', async () => {
+        const raw = conversation([{
+            role: 'assistant',
+            content: { content_type: 'text', parts: ['<box><slider value={5}/></box>'] },
+            metadata: { model_dil_v2: { fallbackMarkdown: 'Quantity: **2**' } },
+        }])
+        const html = await exportFile(exportAllToHtml, raw)
+
+        expect(html).toContain('Quantity: <strong>2</strong>')
+        expect(html).not.toContain('<slider')
+        expect(raw.mapping.m0.message?.content).toEqual({
+            content_type: 'text',
+            parts: ['<box><slider value={5}/></box>'],
+        })
+    })
+
     it('escapes text that is not an assistant reply', async () => {
         const html = await exportFile(exportAllToHtml, conversation([
             { role: 'user', content: { content_type: 'text', parts: ['draw it'] } },

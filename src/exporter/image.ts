@@ -434,12 +434,7 @@ function getSurfaceColor(element: HTMLElement, fallback: string) {
     return fallback
 }
 
-async function prepareRedesignedThread(threadEl: HTMLElement, effect: Effect, isDarkMode: boolean): Promise<ScreenshotSource | null> {
-    const scrollRoot = threadEl.closest<HTMLElement>(REDESIGNED_SCROLL_ROOT_SELECTOR)
-    if (!scrollRoot || !threadEl.querySelector(REDESIGNED_TURN_SELECTOR)) return null
-
-    const backgroundColor = getSurfaceColor(threadEl, isDarkMode ? '#212121' : '#fff')
-
+function preserveRedesignedScroll(scrollRoot: HTMLElement, effect: Effect) {
     const position = createScrollPosition(scrollRoot)
 
     // Loading history grows the list above the viewport, so restore the
@@ -449,7 +444,12 @@ async function prepareRedesignedThread(threadEl: HTMLElement, effect: Effect, is
         return () => position.set(position.max() - distanceFromBottom)
     })
     effect.run()
+    return position
+}
 
+type ScrollPosition = ReturnType<typeof createScrollPosition>
+
+async function loadRedesignedHistory(threadEl: HTMLElement, scrollRoot: HTMLElement, position: ScrollPosition) {
     // Stay at the top until every page of history has loaded. The loader
     // may only fire when the spinner enters the viewport, so step away and
     // back whenever the list stops growing.
@@ -463,7 +463,52 @@ async function prepareRedesignedThread(threadEl: HTMLElement, effect: Effect, is
         position.set(0)
         await sleep(500)
     }
-    if (threadEl.querySelector(HISTORY_SPINNER_SELECTOR)) {
+    return !threadEl.querySelector(HISTORY_SPINNER_SELECTOR)
+}
+
+function getMountedRedesignedTurns(threadEl: HTMLElement) {
+    return Array.from(threadEl.querySelectorAll<HTMLElement>(REDESIGNED_TURN_SELECTOR))
+}
+
+async function walkRedesignedTurns(
+    threadEl: HTMLElement,
+    scrollRoot: HTMLElement,
+    position: ScrollPosition,
+    captureMountedTurns: () => void | Promise<void>,
+) {
+    position.set(0)
+    await sleep(250)
+    while (threadEl.isConnected) {
+        await captureMountedTurns()
+        const previousTop = position.get()
+        if (previousTop >= position.max() - 1) return true
+
+        const lastTurn = getMountedRedesignedTurns(threadEl).at(-1)
+        const lastTurnOffset = lastTurn
+            ? lastTurn.getBoundingClientRect().top - scrollRoot.getBoundingClientRect().top
+            : 0
+        // Move the last mounted turn to the top and let the list mount the next window.
+        position.set(lastTurnOffset > 0 ? previousTop + Math.floor(lastTurnOffset) : position.max())
+        await sleep(250)
+        if (position.get() <= previousTop) break
+    }
+    await captureMountedTurns()
+    return false
+}
+
+function getRedesignedThread() {
+    // ChatGPT keeps previous conversations mounted under hidden ancestors.
+    return Array.from(document.querySelectorAll<HTMLElement>(REDESIGNED_THREAD_SELECTOR))
+        .find(thread => thread.offsetHeight > 0)
+}
+
+async function prepareRedesignedThread(threadEl: HTMLElement, effect: Effect, isDarkMode: boolean): Promise<ScreenshotSource | null> {
+    const scrollRoot = threadEl.closest<HTMLElement>(REDESIGNED_SCROLL_ROOT_SELECTOR)
+    if (!scrollRoot || !threadEl.querySelector(REDESIGNED_TURN_SELECTOR)) return null
+
+    const backgroundColor = getSurfaceColor(threadEl, isDarkMode ? '#212121' : '#fff')
+    const position = preserveRedesignedScroll(scrollRoot, effect)
+    if (!await loadRedesignedHistory(threadEl, scrollRoot, position)) {
         console.warn('[ChatGPT Exporter:screenshot] history is still loading; exporting the loaded part')
     }
 
@@ -473,9 +518,8 @@ async function prepareRedesignedThread(threadEl: HTMLElement, effect: Effect, is
     // where each turn sits in the list rather than by when it was copied.
     const snapshots = new Map<string, { top: number, snapshot: HTMLElement }>()
     const getListOffset = (turn: HTMLElement) => turn.getBoundingClientRect().top - scrollRoot.getBoundingClientRect().top + position.get()
-    const getMountedTurns = () => Array.from(threadEl.querySelectorAll<HTMLElement>(REDESIGNED_TURN_SELECTOR))
     const captureMountedTurns = async () => {
-        const turns = getMountedTurns().filter((turn) => {
+        const turns = getMountedRedesignedTurns(threadEl).filter((turn) => {
             const key = turn.dataset.turnKey
             return !!key && !snapshots.has(key) && turn.offsetHeight > 0
         })
@@ -500,24 +544,7 @@ async function prepareRedesignedThread(threadEl: HTMLElement, effect: Effect, is
         })
     }
 
-    position.set(0)
-    await sleep(250)
-    while (true) {
-        await captureMountedTurns()
-        const previousTop = position.get()
-        if (previousTop >= position.max() - 1) break
-
-        const lastTurn = getMountedTurns().at(-1)
-        const lastTurnOffset = lastTurn
-            ? lastTurn.getBoundingClientRect().top - scrollRoot.getBoundingClientRect().top
-            : 0
-        // Once the last mounted turn reaches the top, whatever is left fits
-        // in the final window, so jump straight to the bottom.
-        position.set(lastTurnOffset > 0 ? previousTop + Math.floor(lastTurnOffset) : position.max())
-        await sleep(250)
-        if (position.get() <= previousTop) break
-    }
-    await captureMountedTurns()
+    await walkRedesignedTurns(threadEl, scrollRoot, position, captureMountedTurns)
     if (snapshots.size === 0) return null
 
     // Keep the copy next to the live thread so it inherits the same CSS
@@ -638,17 +665,59 @@ interface ScreenshotSource {
     backgroundColor: string
 }
 
+const LEGACY_TURN_SELECTOR = '[data-testid^="conversation-turn-"]'
+const LEGACY_CONTAINER_SELECTOR = '[data-turn-id-container][data-is-intersecting]'
+
+function getLegacyConversationTurns() {
+    return Array.from(document.querySelectorAll<HTMLElement>(`#thread ${LEGACY_TURN_SELECTOR}`))
+}
+
+function getLegacyTurnContainers(threadEl: HTMLElement) {
+    return Array.from(threadEl.querySelectorAll<HTMLElement>(LEGACY_CONTAINER_SELECTOR))
+        .filter(element => element.querySelector(LEGACY_TURN_SELECTOR) || element.offsetHeight > 0 || element.style.getPropertyValue('--last-known-height'))
+        .filter(element => element.dataset.turnIdContainer && element.dataset.turnIdContainer !== 'client-created-root')
+}
+
+function preserveLegacyScroll(scrollRoot: HTMLElement, effect: Effect) {
+    effect.add(() => {
+        const { scrollTop, scrollLeft } = scrollRoot
+        const overflowAnchor = scrollRoot.style.overflowAnchor
+        scrollRoot.style.overflowAnchor = 'none'
+
+        return () => {
+            scrollRoot.style.overflowAnchor = overflowAnchor
+            scrollRoot.scrollTop = scrollTop
+            scrollRoot.scrollLeft = scrollLeft
+        }
+    })
+}
+
+async function visitLegacyTurn(threadEl: HTMLElement, scrollRoot: HTMLElement, id: string) {
+    const findContainer = () => Array.from(threadEl.querySelectorAll<HTMLElement>(LEGACY_CONTAINER_SELECTOR))
+        .find(element => element.dataset.turnIdContainer === id)
+
+    for (let pass = 0; pass < 10; pass++) {
+        const container = findContainer()
+        if (!container) break
+
+        const turn = container.querySelector<HTMLElement>(LEGACY_TURN_SELECTOR)
+        if (turn) return { container, turn }
+
+        scrollElementWithinRoot(scrollRoot, container, 'center')
+        await sleep(250)
+    }
+
+    const container = findContainer()
+    return { container, turn: container?.querySelector<HTMLElement>(LEGACY_TURN_SELECTOR) }
+}
+
 async function prepareLegacyThread(effect: Effect, isDarkMode: boolean): Promise<ScreenshotSource | null> {
-    const conversationTurns = Array.from(document.querySelectorAll<HTMLElement>('#thread [data-testid^="conversation-turn-"]'))
+    const conversationTurns = getLegacyConversationTurns()
     const thread = findCommonAncestor(conversationTurns)
     if (!thread || thread.children.length === 0 || thread.scrollHeight < 50) return null
 
     const threadEl = thread as HTMLElement
-    const turnContainers = Array.from(threadEl.querySelectorAll<HTMLElement>('[data-turn-id-container][data-is-intersecting]'))
-        .filter(element => !!element.querySelector('[data-testid^="conversation-turn-"]') || element.offsetHeight > 0 || !!element.style.getPropertyValue('--last-known-height'))
-    const turnContainerIds = turnContainers
-        .map(element => element.dataset.turnIdContainer)
-        .filter((id): id is string => !!id && id !== 'client-created-root')
+    const turnContainerIds = getLegacyTurnContainers(threadEl).map(element => element.dataset.turnIdContainer!)
 
     effect.add(() => {
         threadEl.setAttribute('data-chatgpt-exporter-screenshot-root', '')
@@ -708,20 +777,7 @@ async function prepareLegacyThread(effect: Effect, isDarkMode: boolean): Promise
     })
 
     const scrollRoot = threadEl.closest<HTMLElement>('[data-scroll-root]')
-    if (scrollRoot) {
-        effect.add(() => {
-            const scrollTop = scrollRoot.scrollTop
-            const scrollLeft = scrollRoot.scrollLeft
-            const overflowAnchor = scrollRoot.style.overflowAnchor
-            scrollRoot.style.overflowAnchor = 'none'
-
-            return () => {
-                scrollRoot.style.overflowAnchor = overflowAnchor
-                scrollRoot.scrollTop = scrollTop
-                scrollRoot.scrollLeft = scrollLeft
-            }
-        })
-    }
+    if (scrollRoot) preserveLegacyScroll(scrollRoot, effect)
 
     effect.run()
 
@@ -732,26 +788,8 @@ async function prepareLegacyThread(effect: Effect, isDarkMode: boolean): Promise
     const turnSnapshots = new Map<string, HTMLElement>()
     if (scrollRoot && turnContainerIds.length > 0) {
         for (const turnContainerId of turnContainerIds) {
-            for (let pass = 0; pass < 10; pass++) {
-                const container = Array.from(threadEl.querySelectorAll<HTMLElement>('[data-turn-id-container][data-is-intersecting]'))
-                    .find(element => element.dataset.turnIdContainer === turnContainerId)
-                if (!container) break
-
-                const renderedTurn = container.querySelector<HTMLElement>('[data-testid^="conversation-turn-"]')
-                if (renderedTurn) {
-                    turnSnapshots.set(turnContainerId, container.cloneNode(true) as HTMLElement)
-                    break
-                }
-
-                scrollElementWithinRoot(scrollRoot, container, 'center')
-                await sleep(250)
-            }
-
-            if (!turnSnapshots.has(turnContainerId)) {
-                const placeholder = Array.from(threadEl.querySelectorAll<HTMLElement>('[data-turn-id-container][data-is-intersecting]'))
-                    .find(element => element.dataset.turnIdContainer === turnContainerId)
-                if (placeholder) turnSnapshots.set(turnContainerId, placeholder.cloneNode(true) as HTMLElement)
-            }
+            const { container } = await visitLegacyTurn(threadEl, scrollRoot, turnContainerId)
+            if (container) turnSnapshots.set(turnContainerId, container.cloneNode(true) as HTMLElement)
         }
     }
     else if (scrollRoot && conversationTurns[0]) {
@@ -791,18 +829,108 @@ async function prepareLegacyThread(effect: Effect, isDarkMode: boolean): Promise
     return { screenshotEls: [screenshotEl], backgroundColor: isDarkMode ? '#212121' : '#fff' }
 }
 
+let threadCaptureInProgress = false
+
+async function withThreadCapture<T>(capture: (effect: Effect) => Promise<T>) {
+    if (threadCaptureInProgress) {
+        alert(i18n.t('Another capture is already running'))
+        return undefined
+    }
+
+    threadCaptureInProgress = true
+    const effect = new Effect()
+    try {
+        return await capture(effect)
+    }
+    finally {
+        effect.dispose()
+        threadCaptureInProgress = false
+    }
+}
+
+/** Capture mounted turns before scrolling can remount them and reset their controls. */
+export function captureRenderedTurns<T>(capture: (turn: HTMLElement) => T) {
+    return withThreadCapture(async (effect) => {
+        const thread = getRedesignedThread()
+        const scrollRoot = thread?.closest<HTMLElement>(REDESIGNED_SCROLL_ROOT_SELECTOR)
+        const fallbackColor = getColorScheme() === 'dark' ? '#212121' : '#fff'
+
+        if (thread && scrollRoot && getMountedRedesignedTurns(thread).length) {
+            const backgroundColor = getSurfaceColor(thread, fallbackColor)
+            const position = preserveRedesignedScroll(scrollRoot, effect)
+            const snapshots = new Map<string, { top: number, value: T }>()
+            const captureMounted = () => {
+                const scrollTop = scrollRoot.getBoundingClientRect().top
+                for (const turn of getMountedRedesignedTurns(thread)) {
+                    const key = turn.dataset.turnKey
+                    if (!key || !turn.offsetHeight) continue
+                    const top = turn.getBoundingClientRect().top - scrollTop + position.get()
+                    const snapshot = snapshots.get(key)
+                    if (snapshot) snapshot.top = top
+                    else snapshots.set(key, { top, value: capture(turn) })
+                }
+            }
+
+            captureMounted()
+            const height = position.max()
+            const loaded = await loadRedesignedHistory(thread, scrollRoot, position)
+            // Prepending older history shifts the offsets of the initial captures.
+            const growth = position.max() - height
+            snapshots.forEach(snapshot => snapshot.top += growth)
+            const reachedBottom = await walkRedesignedTurns(thread, scrollRoot, position, captureMounted)
+            if (!thread.isConnected) return null
+
+            const turns = [...snapshots.values()].sort((a, b) => a.top - b.top).map(snapshot => snapshot.value)
+            return { turns, backgroundColor, partial: !loaded || !reachedBottom }
+        }
+
+        const mounted = getLegacyConversationTurns().filter(turn => turn.offsetHeight > 0)
+        const container = findCommonAncestor(mounted) ?? mounted[0]
+        if (!container) return null
+
+        const backgroundColor = getSurfaceColor(container, fallbackColor)
+        const legacyRoot = container.closest<HTMLElement>('[data-scroll-root]')
+        const threadEl = container.closest<HTMLElement>('#thread') ?? container
+        const turnContainers = new Set(getLegacyTurnContainers(threadEl))
+        if (!turnContainers.size) return { turns: mounted.map(capture), backgroundColor, partial: false }
+
+        const mountedTurns = new Set(mounted)
+        const slots = Array.from(threadEl.querySelectorAll<HTMLElement>(`${LEGACY_TURN_SELECTOR}, ${LEGACY_CONTAINER_SELECTOR}`))
+            .filter(element => turnContainers.has(element) || (mountedTurns.has(element) && !element.closest(LEGACY_CONTAINER_SELECTOR)))
+        const snapshots = new Map(mounted.map((turn) => {
+            const slot = turn.closest<HTMLElement>(LEGACY_CONTAINER_SELECTOR) ?? turn
+            return [slot, capture(turn)] as const
+        }))
+        const turns: T[] = []
+        if (legacyRoot) {
+            preserveLegacyScroll(legacyRoot, effect)
+            effect.run()
+        }
+        for (const slot of slots) {
+            if (snapshots.has(slot)) turns.push(snapshots.get(slot)!)
+            else if (legacyRoot && slot.dataset.turnIdContainer) {
+                const { turn } = await visitLegacyTurn(threadEl, legacyRoot, slot.dataset.turnIdContainer)
+                if (turn?.offsetHeight) turns.push(capture(turn))
+            }
+        }
+
+        if (!threadEl.isConnected) return null
+        return { turns, backgroundColor, partial: slots.length !== turns.length }
+    })
+}
+
 export async function exportToPng(fileNameFormat: string) {
     if (!checkIfConversationStarted()) {
         alert(i18n.t('Please start a conversation first'))
         return false
     }
 
-    const effect = new Effect()
+    return await withThreadCapture(effect => exportPng(fileNameFormat, effect)) ?? false
+}
+
+async function exportPng(fileNameFormat: string, effect: Effect) {
     const isDarkMode = getColorScheme() === 'dark'
-    // ChatGPT keeps previous conversations mounted under hidden ancestors.
-    // Capture the visible thread, not the first cached conversation in the DOM.
-    const redesignedThread = Array.from(document.querySelectorAll<HTMLElement>(REDESIGNED_THREAD_SELECTOR))
-        .find(thread => thread.offsetHeight > 0)
+    const redesignedThread = getRedesignedThread()
     const source = redesignedThread
         ? await prepareRedesignedThread(redesignedThread, effect, isDarkMode)
         : await prepareLegacyThread(effect, isDarkMode)

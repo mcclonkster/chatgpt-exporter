@@ -57,6 +57,7 @@ English &nbsp;&nbsp;|&nbsp;&nbsp; [Français](./README_FR.md) &nbsp;&nbsp;|&nbsp
 - Screenshot (PNG)
 - Markdown
 - HTML
+- HTML (Rendered) — an offline snapshot of the open conversation, including supported Intelligent UI graphics and visible control values. Controls are frozen. Images or embedded content that cannot be copied may be missing.
 - JSON (OpenAI official format, TavernAI/SillyTavern and Ooba)
 
 Use **Export All** to export many conversations at once.

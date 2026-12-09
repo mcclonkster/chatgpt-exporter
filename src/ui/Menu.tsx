@@ -4,6 +4,7 @@ import { exportToHtml } from '../exporter/html'
 import { exportToPng } from '../exporter/image'
 import { exportToJson, exportToOoba, exportToTavern } from '../exporter/json'
 import { exportToMarkdown } from '../exporter/markdown'
+import { exportToRenderedHtml } from '../exporter/renderedHtml'
 import { exportToText } from '../exporter/text'
 import { useWindowResize } from '../hooks/useWindowResize'
 import { Dialog } from './Dialog'
@@ -105,6 +106,7 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
     const onClickPng = useCallback(() => exportToPng(format), [format])
     const onClickMarkdown = useCallback(() => exportToMarkdown(format, metaList), [format, metaList])
     const onClickHtml = useCallback(() => exportToHtml(format, metaList), [format, metaList])
+    const onClickRenderedHtml = useCallback(() => exportToRenderedHtml(format), [format])
     const onClickJSON = useCallback(() => {
         setJsonOpen(true)
         return false
@@ -197,6 +199,12 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
                     icon={IconJSON}
                     className="ce-row-half"
                     onClick={onClickJSON}
+                />
+                <MenuItem
+                    text={t('HTML (Rendered)')}
+                    icon={FileCode}
+                    className="ce-row-full"
+                    onClick={onClickRenderedHtml}
                 />
                 <Dialog
                     open={jsonOpen}
