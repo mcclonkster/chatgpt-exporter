@@ -78,20 +78,26 @@ function main() {
         for (const selector of [PROFILE_BUTTON_SELECTOR, SIDEBAR_SCROLL_SELECTOR, RAIL_MENU_BUTTON_SELECTOR, AUTOMATIONS_SELECTOR]) {
             sentinel.on(selector, syncNavMenu)
         }
-        syncNavMenu()
-        setInterval(syncNavMenu, 1000)
+        // The prompt toolbar is nested in the transcript. Only the answer toolbar
+        // is a direct child of the completed turn.
+        const replySelectors = ['[data-talvt-turn-state="complete"] > .turn-action-controls', '[data-testid="copy-turn-action-button"]']
+        const replySelector = replySelectors.join(', ')
+        sentinel.on(replySelectors, mountReplyActions)
+
+        // The toolbar can mount before its answer, or lose its injected children
+        // without triggering another animationstart. Reuse the sidebar fallback.
+        const syncControls = () => {
+            syncNavMenu()
+            document.querySelectorAll(replySelector).forEach(mountReplyActions)
+        }
+        syncControls()
+        setInterval(syncControls, 1000)
 
         // Support for share page. Added 2024-09-07.
         if (isSharePage()) {
             sentinel.on(`div[role="presentation"] > .w-full > div >.flex.w-full`, (target) => {
                 target.prepend(getMenuContainer())
             })
-        }
-
-        // ChatGPT recycles the toolbar as answers scroll into view.
-        for (const selector of ['[data-talvt-turn-state="complete"] .turn-action-controls', '[data-testid="copy-turn-action-button"]']) {
-            sentinel.on(selector, mountReplyActions)
-            document.querySelectorAll(selector).forEach(mountReplyActions)
         }
 
         watchMessageTimestamps()

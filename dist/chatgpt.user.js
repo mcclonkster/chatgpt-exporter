@@ -3,7 +3,7 @@
 // @name:zh-CN         ChatGPT Exporter
 // @name:zh-TW         ChatGPT Exporter
 // @namespace          pionxzh
-// @version            2.44.2
+// @version            2.44.3
 // @author             pionxzh
 // @description        Export ChatGPT conversations with one click — backup & share effortlessly!
 // @description:zh-CN  一键导出 ChatGPT 对话，轻松备份与分享
@@ -18755,15 +18755,18 @@
 				RAIL_MENU_BUTTON_SELECTOR,
 				AUTOMATIONS_SELECTOR
 			]) import_sentinel_umd.default.on(selector, syncNavMenu);
-			syncNavMenu();
-			setInterval(syncNavMenu, 1e3);
+			const replySelectors = ["[data-talvt-turn-state=\"complete\"] > .turn-action-controls", "[data-testid=\"copy-turn-action-button\"]"];
+			const replySelector = replySelectors.join(", ");
+			import_sentinel_umd.default.on(replySelectors, mountReplyActions);
+			const syncControls = () => {
+				syncNavMenu();
+				document.querySelectorAll(replySelector).forEach(mountReplyActions);
+			};
+			syncControls();
+			setInterval(syncControls, 1e3);
 			if (isSharePage()) import_sentinel_umd.default.on(`div[role="presentation"] > .w-full > div >.flex.w-full`, (target) => {
 				target.prepend(getMenuContainer());
 			});
-			for (const selector of ["[data-talvt-turn-state=\"complete\"] .turn-action-controls", "[data-testid=\"copy-turn-action-button\"]"]) {
-				import_sentinel_umd.default.on(selector, mountReplyActions);
-				document.querySelectorAll(selector).forEach(mountReplyActions);
-			}
 			watchMessageTimestamps();
 		});
 	}
