@@ -5,6 +5,7 @@ import { ScriptStorage } from './storage'
 type ExportedTimes = Record<string, number>
 
 export type ExportStatus = 'all' | 'not_exported' | 'updated' | 'not_exported_or_updated'
+export type UpdatePeriod = 'today' | 'yesterday' | 'week'
 
 interface ExportedConversation {
     id: string
@@ -19,6 +20,30 @@ export function toMs(time: number | string | undefined): number {
     if (time == null) return 0
     if (typeof time === 'number') return time * 1000
     return new Date(time).getTime()
+}
+
+/** Select by update time independently of previous exports. */
+export function filterByUpdatePeriod<T extends ExportedConversation>(conversations: T[], period: UpdatePeriod, now = Date.now()): T[] {
+    let start: number
+    let end = now
+    if (period === 'week') {
+        start = now - 7 * 24 * 60 * 60 * 1000
+    }
+    else {
+        const boundary = new Date(now)
+        boundary.setHours(0, 0, 0, 0)
+        if (period === 'yesterday') {
+            end = boundary.getTime()
+            boundary.setDate(boundary.getDate() - 1)
+        }
+        start = boundary.getTime()
+    }
+
+    return conversations.filter((conversation) => {
+        if (conversation.update_time == null) return false
+        const time = toMs(conversation.update_time)
+        return time >= start && (period === 'yesterday' ? time < end : time <= end)
+    })
 }
 
 /**

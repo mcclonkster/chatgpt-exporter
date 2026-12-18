@@ -1,7 +1,7 @@
 import { fetchConversation, getCurrentChatId, getFileAttachmentNames, processConversation, shouldSkipMessageInExport, withImageAssets } from '../api'
 import { KEY_SOURCES_ENABLED, KEY_THINKING_ENABLED, KEY_TIMESTAMP_24H, KEY_TIMESTAMP_ENABLED, KEY_TIMESTAMP_HTML, baseUrl } from '../constants'
 import i18n from '../i18n'
-import { checkIfConversationStarted, getUserAvatar } from '../page'
+import { checkIfConversationStarted, getChatIdFromUrl, getUserAvatar } from '../page'
 import templateHtml from '../template.html?raw'
 import { checkIfTemporaryChatIsExportable } from '../temporaryChat'
 import { transformContentReferences } from '../utils/citations'
@@ -17,11 +17,31 @@ import type { ApiConversationWithId, ConversationNodeMessage, ConversationResult
 import type { BatchExportResult, ExportTarget } from '../utils/exportTarget'
 import type { ExportMeta } from '../ui/SettingContext'
 import type { PartInfo } from '../utils/download'
+import { interactiveOptions } from './cards'
+import type { InteractiveOptions } from './cards'
+import defaultHead from './cards/head.html?raw'
+import page from './cards/page.js.txt?raw'
 import { escapeHtml, fillTemplate, metaDetailsHtml } from './htmlTemplate'
 import { getMetaVariables, resolveMetaList } from './meta'
 
+export async function exportInteractiveHtml(fileNameFormat: string, metaList: ExportMeta[]) {
+    try {
+        return await exportCurrentHtml(fileNameFormat, metaList, true)
+    }
+    catch (error) {
+        console.error('Failed to render conversation HTML', error)
+        alert(i18n.t('Failed to render conversation HTML'))
+        return false
+    }
+}
+
 export async function exportToHtml(fileNameFormat: string, metaList: ExportMeta[]) {
-    if (!checkIfConversationStarted()) {
+    return exportCurrentHtml(fileNameFormat, metaList, false)
+}
+
+async function exportCurrentHtml(fileNameFormat: string, metaList: ExportMeta[], rendered: boolean) {
+    const sourceUrl = location.href
+    if (!(rendered && getChatIdFromUrl()) && !checkIfConversationStarted()) {
         alert(i18n.t('Please start a conversation first'))
         return false
     }
@@ -36,10 +56,12 @@ export async function exportToHtml(fileNameFormat: string, metaList: ExportMeta[
     const chatId = await getCurrentChatId()
     const rawConversation = await withImageAssets(await fetchConversation(chatId))
     const enableThinking = ScriptStorage.get<boolean>(KEY_THINKING_ENABLED) ?? false
-    const conversation = processConversation(rawConversation, { enableThinking, canvasLabels: i18n.t })
-    const html = conversationToHtml(conversation, userAvatar, metaList)
+    const conversation = processConversation(rawConversation, { enableThinking, canvasLabels: i18n.t, preserveCardReplies: rendered })
+    const options = rendered ? await interactiveOptions(conversation) : undefined
+    const html = conversationToHtml(conversation, userAvatar, metaList, options)
+    if (rendered && location.href !== sourceUrl) return false
 
-    const fileName = getFileNameWithFormat(fileNameFormat, 'html', { title: conversation.title, chatId, createTime: conversation.createTime, updateTime: conversation.updateTime })
+    const fileName = getFileNameWithFormat(rendered ? `${fileNameFormat}-rendered` : fileNameFormat, 'html', { title: conversation.title, chatId, createTime: conversation.createTime, updateTime: conversation.updateTime })
     downloadFile(fileName, 'text/html', standardizeLineBreaks(html))
 
     return true
@@ -73,7 +95,7 @@ export async function exportAllToHtml(fileNameFormat: string, apiConversations: 
     })
 }
 
-function conversationToHtml(conversation: ConversationResult, avatar: string, metaList?: ExportMeta[]) {
+function conversationToHtml(conversation: ConversationResult, avatar: string, metaList?: ExportMeta[], options?: InteractiveOptions) {
     const { id, title, conversationNodes } = conversation
 
     const enableTimestamp = ScriptStorage.get<boolean>(KEY_TIMESTAMP_ENABLED) ?? false
@@ -113,7 +135,8 @@ function conversationToHtml(conversation: ConversationResult, avatar: string, me
             postSteps = [input => `<p class="no-katex" dir="auto">${escapeHtml(input)}</p>`]
         }
         const postProcess = (input: string) => postSteps.reduce((acc, fn) => fn(acc), input)
-        const content = transformContent(message.content, message.metadata, postProcess)
+        const fallback = transformContent(message.content, message.metadata, postProcess)
+        const content = options?.renderContent(message, fallback) ?? fallback
         const attachments = getFileAttachmentNames(message)
         const attachmentsHtml = attachments.length
             ? `<ul class="attachments">${attachments.map(name => `<li>📎 ${escapeHtml(name)}</li>`).join('')}</ul>`
@@ -165,6 +188,8 @@ function conversationToHtml(conversation: ConversationResult, avatar: string, me
         lang: escapeHtml(lang),
         theme: escapeHtml(theme),
         avatar,
+        head: options?.head ?? defaultHead,
+        scripts: `<script>${page}</script>${options?.extraScripts ?? ''}`,
         details: metaDetailsHtml(_metaList),
         content: conversationHtml,
     })

@@ -57,10 +57,19 @@ English &nbsp;&nbsp;|&nbsp;&nbsp; [Français](./README_FR.md) &nbsp;&nbsp;|&nbsp
 - Screenshot (PNG)
 - Markdown
 - HTML
-- HTML (Rendered) — an offline snapshot of the open conversation, including supported Intelligent UI graphics and visible control values. Controls are frozen. Images or embedded content that cannot be copied may be missing.
+- HTML (Rendered) — saves supported interactive replies from conversation data. Card programs run in an isolated worker when you open the file. Unsupported replies show their text instead.
+- HTML (Snapshot) — an offline snapshot of the open conversation, including supported Intelligent UI graphics and visible control values. Controls are frozen. Images or embedded content that cannot be copied may be missing.
 - JSON (OpenAI official format, TavernAI/SillyTavern and Ooba)
 
 Use **Export All** to export many conversations at once.
+
+In **Export All → Select...**, choose **Updated Today**, **Updated Yesterday**, or **Updated This Week** to select conversations by their update date, regardless of previous exports. Today and yesterday use your local calendar days; this week means the rolling last seven days. These actions replace the selection within the currently loaded, search-filtered list; they do not export automatically.
+
+The export progress bar separates fetching conversations from preparing JSON files, compressing the ZIP, finalizing it, and requesting the browser download. ZIP percentages come from the compression library. “Download requested” means the browser was asked to download the file, not that it has finished saving. During file preparation, **Stop after this batch** lets the current file finish but prevents another batch from starting.
+
+Choose **JSON → Raw API response** to download the current conversation's API response body before JSON decoding or export formatting. This preserves the response body's whitespace, escapes and number spelling without adding an array wrapper. Existing JSON exports are unchanged.
+
+The raw response contains private conversation data. It does not include HTTP headers or separately downloaded attachments. The browser handles HTTP decompression before this body is available; this is not a network-packet capture.
 
 ## 💬 Using DeepSeek too?
 

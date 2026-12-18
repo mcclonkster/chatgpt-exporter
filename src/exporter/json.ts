@@ -1,4 +1,4 @@
-import { fetchConversation, getCurrentChatId, processConversation } from '../api'
+import { fetchConversation, fetchRawConversation, getCurrentChatId, processConversation } from '../api'
 import i18n from '../i18n'
 import { checkIfConversationStarted } from '../page'
 import { checkIfTemporaryChatIsExportable } from '../temporaryChat'
@@ -8,10 +8,30 @@ import { runBatchExport } from '../utils/exportTarget'
 import { getFilesEnabled, saveConversationFiles } from '../utils/conversationFiles'
 import { extractImageFiles, getImageMode } from '../utils/imageFiles'
 import type { ConversationFiles, SkippedFile } from '../utils/conversationFiles'
+import { sleep } from '../utils/utils'
 import type { ApiConversationWithId } from '../api'
 import type { BatchExportResult, ExportTarget } from '../utils/exportTarget'
 import type { ExportMeta } from '../ui/SettingContext'
 import type { PartInfo } from '../utils/download'
+
+export async function exportToRawJson() {
+    if (!checkIfConversationStarted()) {
+        alert(i18n.t('Please start a conversation first'))
+        return false
+    }
+
+    if (!checkIfTemporaryChatIsExportable()) {
+        alert(i18n.t('Temporary chat could not be captured'))
+        return false
+    }
+
+    const chatId = await getCurrentChatId()
+    const body = await fetchRawConversation(chatId)
+    const fileName = getFileNameWithFormat('chatgpt-api-response-{chat_id}-{timestamp}', 'json', { chatId })
+    downloadFile(fileName, 'application/json', body)
+
+    return true
+}
 
 export async function exportToJson(fileNameFormat: string) {
     if (!checkIfConversationStarted()) {
@@ -111,12 +131,15 @@ export async function exportToOoba(fileNameFormat: string) {
 }
 
 // One file holds the whole batch, so it cannot go into a folder: a partial batch would replace a full one.
-export async function exportAllToOfficialJson(_fileNameFormat: string, apiConversations: ApiConversationWithId[], _metaList?: ExportMeta[], projectName?: string, partIndex?: number, totalParts?: number, _target?: ExportTarget): Promise<BatchExportResult> {
+export async function exportAllToOfficialJson(_fileNameFormat: string, apiConversations: ApiConversationWithId[], _metaList?: ExportMeta[], projectName?: string, partIndex?: number, totalParts?: number, target?: ExportTarget): Promise<BatchExportResult> {
     const partInfo: PartInfo | undefined = (partIndex != null && totalParts != null)
         ? { part: partIndex, total: totalParts }
         : undefined
     const content = conversationToJson(apiConversations)
+    target?.onProgress?.({ phase: 'starting-download' })
+    if (target?.onProgress) await sleep(1)
     downloadFile(buildJsonBatchFileName(projectName, partInfo), 'application/json', content)
+    target?.onProgress?.({ phase: 'download-requested' })
 
     return { succeeded: apiConversations, failed: [] }
 }

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks'
 import { useTranslation } from '../i18n'
-import { exportToHtml } from '../exporter/html'
+import { exportInteractiveHtml, exportToHtml } from '../exporter/html'
 import { exportToPng } from '../exporter/image'
-import { exportToJson, exportToOoba, exportToTavern } from '../exporter/json'
+import { exportToJson, exportToOoba, exportToRawJson, exportToTavern } from '../exporter/json'
 import { exportToMarkdown } from '../exporter/markdown'
 import { exportToRenderedHtml } from '../exporter/renderedHtml'
 import { exportToText } from '../exporter/text'
@@ -106,6 +106,7 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
     const onClickPng = useCallback(() => exportToPng(format), [format])
     const onClickMarkdown = useCallback(() => exportToMarkdown(format, metaList), [format, metaList])
     const onClickHtml = useCallback(() => exportToHtml(format, metaList), [format, metaList])
+    const onClickInteractiveHtml = useCallback(() => exportInteractiveHtml(format, metaList), [format, metaList])
     const onClickRenderedHtml = useCallback(() => exportToRenderedHtml(format), [format])
     const onClickJSON = useCallback(() => {
         setJsonOpen(true)
@@ -120,6 +121,7 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
         return false
     }, [])
     const onClickOfficialJSON = useCallback(() => exportToJson(format), [format])
+    const onClickRawJSON = useCallback(() => exportToRawJson(), [])
     const onClickTavern = useCallback(() => exportToTavern(format), [format])
     const onClickOoba = useCallback(() => exportToOoba(format), [format])
 
@@ -204,6 +206,12 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
                     text={t('HTML (Rendered)')}
                     icon={FileCode}
                     className="ce-row-full"
+                    onClick={onClickInteractiveHtml}
+                />
+                <MenuItem
+                    text={t('HTML (Snapshot)')}
+                    icon={FileCode}
+                    className="ce-row-full"
                     onClick={onClickRenderedHtml}
                 />
                 <Dialog
@@ -217,6 +225,12 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
                         icon={IconCopy}
                         className="ce-row-full"
                         onClick={onClickOfficialJSON}
+                    />
+                    <MenuItem
+                        text={t('Raw API response')}
+                        icon={IconCopy}
+                        className="ce-row-full"
+                        onClick={onClickRawJSON}
                     />
                     <MenuItem
                         text="JSONL (TavernAI, SillyTavern)"

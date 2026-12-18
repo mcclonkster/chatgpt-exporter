@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import JSZip from 'jszip'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ApiConversationWithId } from '../src/api'
+import type { ExportFileProgress } from '../src/utils/exportTarget'
 
 const downloadFile = vi.hoisted(() => vi.fn())
 
@@ -19,7 +20,7 @@ vi.mock('../src/utils/download', async importOriginal => ({
     downloadFile,
 }))
 
-const { canSaveToFolder, downloadZip, pickExportFolder, withChatId, writeFileToFolder } = await import('../src/utils/exportTarget')
+const { canSaveToFolder, downloadZip, runBatchExport, pickExportFolder, withChatId, writeFileToFolder } = await import('../src/utils/exportTarget')
 const { exportAllToMarkdown } = await import('../src/exporter/markdown')
 
 /** An in-memory folder with the parts of `FileSystemDirectoryHandle` the export uses */
@@ -68,12 +69,24 @@ describe('saving to a folder', () => {
     it('writes every file, with folders, in place of older copies', async () => {
         const folder = fakeFolder()
         folder.files.set('a.md', 'old')
+        const progress: ExportFileProgress[] = []
 
-        await writeFileToFolder(folder.root, 'a.md', 'new')
-        await writeFileToFolder(folder.root, 'assets/img.png', 'png')
+        await runBatchExport({
+            conversations: [{ id: 'a' }, { id: 'b' }] as ApiConversationWithId[],
+            extWithDot: '.md',
+            zipName: 'unused.zip',
+            target: { kind: 'folder', directory: folder.root, onProgress: event => progress.push(event) },
+            buildConversation: c => c.id === 'a' ? { fileName: 'a.md', content: 'new' } : { fileName: 'b.md', content: 'png' },
+        })
 
-        expect(Object.fromEntries(folder.files)).toEqual({ 'a.md': 'new', 'assets/img.png': 'png' })
+        expect(Object.fromEntries(folder.files)).toEqual({ 'a.md': 'new', 'b.md': 'png' })
         expect(downloadFile).not.toHaveBeenCalled()
+        expect(progress).toEqual([
+            { phase: 'writing', completed: 0, total: 2 },
+            { phase: 'writing', completed: 1, total: 2 },
+            { phase: 'writing', completed: 2, total: 2 },
+            { phase: 'saved' },
+        ])
     })
 
     it('keeps the older copy when a write fails', async () => {
@@ -93,6 +106,46 @@ describe('saving to a folder', () => {
         expect([name, type]).toEqual(['chatgpt.zip', 'application/zip'])
         const zip = await JSZip.loadAsync(await (blob as Blob).arrayBuffer())
         expect(await zip.file('a.md')!.async('string')).toBe('text')
+    })
+
+    it('forwards measured compression progress and waits for the ZIP before requesting a download', async () => {
+        const zip = zipOf({ 'example.json': '{}' })
+        const pending = Promise.withResolvers<Blob>()
+        let update: Parameters<typeof zip.generateAsync>[1]
+        vi.spyOn(zip, 'generateAsync').mockImplementation((_options, onUpdate) => {
+            update = onUpdate
+            return pending.promise
+        })
+        const progress: ExportFileProgress[] = []
+        const saving = downloadZip(zip, 'example.zip', event => progress.push(event))
+
+        update?.({ percent: 25.7, currentFile: 'example.json' })
+        update?.({ percent: 25.9, currentFile: 'example.json' })
+        update?.({ percent: 78.2, currentFile: 'example.json' })
+        update?.({ percent: 100, currentFile: 'example.json' })
+        expect(progress).toEqual([
+            { phase: 'compressing', percent: 0 },
+            { phase: 'compressing', percent: 25 },
+            { phase: 'compressing', percent: 78 },
+            { phase: 'finalizing' },
+        ])
+        expect(downloadFile).not.toHaveBeenCalled()
+
+        pending.resolve(new Blob(['archive']))
+        await saving
+        expect(progress.slice(-2)).toEqual([{ phase: 'starting-download' }, { phase: 'download-requested' }])
+        expect(downloadFile).toHaveBeenCalledWith('example.zip', 'application/zip', expect.any(Blob))
+    })
+
+    it('does not report a download request when ZIP generation fails', async () => {
+        const zip = zipOf({ 'example.json': '{}' })
+        vi.spyOn(zip, 'generateAsync').mockRejectedValue(new Error('compression failed'))
+        const progress: ExportFileProgress[] = []
+
+        await expect(downloadZip(zip, 'example.zip', event => progress.push(event))).rejects.toThrow('compression failed')
+
+        expect(progress).toEqual([{ phase: 'compressing', percent: 0 }])
+        expect(downloadFile).not.toHaveBeenCalled()
     })
 
     it('writes each conversation of a Markdown export to its own file', async () => {

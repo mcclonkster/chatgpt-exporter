@@ -501,6 +501,7 @@
     margin-bottom: 16px;
     border-radius: 9999px;
     background-color: var(--ce-track);
+    overflow: hidden;
 }
 
 .ce-progress-bar {
@@ -595,6 +596,20 @@
     flex-wrap: wrap;
     gap: 8px;
     margin-top: 8px;
+}
+
+.ce-progress-bar-indeterminate {
+    width: 30%;
+    animation: ce-progress-indeterminate 1.5s ease-in-out infinite;
+}
+
+@keyframes ce-progress-indeterminate {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(334%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .ce-progress-bar-indeterminate { animation: none; }
 }
 
 @media (max-width: 480px) {

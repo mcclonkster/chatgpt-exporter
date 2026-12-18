@@ -9,15 +9,15 @@ import { exportAllToMarkdown } from '../exporter/markdown'
 import { applyHead, refreshConversationList } from '../utils/conversationList'
 import { useGMStorage } from '../hooks/useGMStorage'
 import { downloadFile } from '../utils/download'
-import { filterByExportStatus, markExported, toMs } from '../utils/exportHistory'
+import { filterByExportStatus, filterByUpdatePeriod, markExported, toMs } from '../utils/exportHistory'
 import { canSaveToFolder, createFolderExportSession, formatExportError, pickExportFolder, withChatId } from '../utils/exportTarget'
 import { collectConversations } from '../utils/importFiles'
 import { RequestQueue } from '../utils/queue'
 import { sleep, timestamp } from '../utils/utils'
 import type { ApiConversationItem, ApiConversationWithId, ApiProjectInfo } from '../api'
-import type { ExportStatus } from '../utils/exportHistory'
+import type { ExportStatus, UpdatePeriod } from '../utils/exportHistory'
 import type { SkippedFile } from '../utils/conversationFiles'
-import type { BatchExportResult, ExportFailure, ExportTarget } from '../utils/exportTarget'
+import type { BatchExportResult, ExportFailure, ExportFileProgress, ExportTarget } from '../utils/exportTarget'
 import type { FC } from '../type'
 import { CheckBox } from './CheckBox'
 import { Dialog } from './Dialog'
@@ -276,6 +276,11 @@ const ConversationSelect: FC<ConversationSelectProps> = ({
         setSelected(filterByExportStatus(filtered, status, exportType))
     }, [filtered, setSelected, exportType])
 
+    const selectByUpdatePeriod = useCallback((period: UpdatePeriod) => {
+        lastClickedIndex.current = -1
+        setSelected(filterByUpdatePeriod(filtered, period))
+    }, [filtered, setSelected])
+
     return (
         <>
             {/* ── Search input ── */}
@@ -323,7 +328,8 @@ const ConversationSelect: FC<ConversationSelectProps> = ({
                         title={t('Select by Export Status')}
                         onChange={(e) => {
                             const val = e.currentTarget.value
-                            if (val) selectByExportStatus(val as ExportStatus)
+                            if (val === 'today' || val === 'yesterday' || val === 'week') selectByUpdatePeriod(val)
+                            else if (val) selectByExportStatus(val as ExportStatus)
                         }}
                     >
                         <option value="" disabled>{t('Select...')}</option>
@@ -331,6 +337,9 @@ const ConversationSelect: FC<ConversationSelectProps> = ({
                         <option value="not_exported">{t('Select Not Exported')}</option>
                         <option value="updated">{t('Select Updated')}</option>
                         <option value="not_exported_or_updated">{t('Select Not Exported or Updated')}</option>
+                        <option value="today">{t('Updated Today')}</option>
+                        <option value="yesterday">{t('Updated Yesterday')}</option>
+                        <option value="week">{t('Updated This Week')}</option>
                     </select>
                     <span className="ce-toolbar-hint">
                         {t('Shift Select Hint')}
@@ -449,6 +458,19 @@ const ConversationSelect: FC<ConversationSelectProps> = ({
     )
 }
 
+function describeFileProgress(progress: ExportFileProgress, exportType: string, t: (key: string) => string): string {
+    switch (progress.phase) {
+        case 'preparing-files': return t('Preparing files')
+        case 'preparing': return t(exportType === 'JSON (ZIP)' ? 'Preparing JSON files' : 'Preparing files')
+        case 'compressing': return t('Compressing ZIP')
+        case 'finalizing': return t('Finalizing ZIP')
+        case 'starting-download': return t('Starting download')
+        case 'download-requested': return t('Download requested')
+        case 'writing': return t('Writing files')
+        case 'saved': return t('Files saved to folder')
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DialogContent component
 // ---------------------------------------------------------------------------
@@ -486,6 +508,8 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
     }, [apiConversations, hiddenConversations])
     const conversations = exportSource === 'API' ? allApiConversations : localConversations
 
+    const [isExport, setIsExport] = useState(false)
+    const [fileProgress, setFileProgress] = useState<ExportFileProgress | null>(null)
     const [projects, setProjects] = useState<ApiProjectInfo[]>([])
     const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
     const [projectsLoading, setProjectsLoading] = useState(false)
@@ -627,13 +651,18 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
     const exportBatch = useCallback(async (conversations: ApiConversationWithId[], partIndex: number, totalParts: number): Promise<BatchExportResult> => {
         const callback = exportAllOptions.find(o => o.label === exportType)?.callback
         if (!callback || conversations.length === 0) return { succeeded: [], failed: [] }
-        const target = targetRef.current
+        const target: ExportTarget = { ...targetRef.current, onProgress: setFileProgress }
         const fileNameFormat = target.kind === 'folder' ? withChatId(format) : format
         let result: BatchExportResult
         try {
+            setFileProgress(exportType === 'JSON (ZIP)'
+                ? { phase: 'preparing', completed: 0, total: conversations.length }
+                : { phase: 'preparing-files' })
+            await sleep(1)
             result = await callback(fileNameFormat, conversations, metaList, selectedProject?.display.name, partIndex, totalParts, target)
         }
         catch (err) {
+            setFileProgress(null)
             const reason = formatExportError(err)
             console.error('Export batch failed:', err)
             return {
@@ -717,7 +746,10 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
                 }
                 batchIndexRef.current++
                 const nextChunk = pendingBatchesRef.current[batchIndexRef.current]
-                if (nextChunk) startApiBatch(nextChunk)
+                if (nextChunk) {
+                    setFileProgress(null)
+                    startApiBatch(nextChunk)
+                }
             }
             else {
                 finishExport()
@@ -832,7 +864,7 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
             }
             if (i < chunks.length - 1) await sleep(400)
         }
-        finishExport()
+        finishExport(cancelledRef.current)
     }, [disabled, selected, localConversations, exportBatch, finishExport])
 
     const exportAll = useCallback(async () => {
@@ -852,6 +884,9 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
             if (!directory) return
             targetRef.current = { kind: 'folder', directory, session: createFolderExportSession() }
         }
+        cancelledRef.current = false
+        setIsExport(true)
+        setFileProgress(null)
         if (exportSource === 'API') exportAllFromApi()
         else await exportAllFromLocal()
     }, [disabled, toFolder, exportSource, exportAllFromApi, exportAllFromLocal, t])
@@ -859,6 +894,8 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
     const deleteAll = useCallback(() => {
         if (disabled) return
         if (!confirm(t('Conversation Delete Alert'))) return
+        setIsExport(false)
+        setFileProgress(null)
         deleteQueue.clear()
         selected.forEach(({ id, title }) => {
             deleteQueue.add({ name: title, request: () => deleteConversation(id) })
@@ -869,6 +906,8 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
     const archiveAll = useCallback(() => {
         if (disabled) return
         if (!confirm(t('Conversation Archive Alert'))) return
+        setIsExport(false)
+        setFileProgress(null)
         archiveQueue.clear()
         selected.forEach(({ id, title }) => {
             archiveQueue.add({ name: title, request: () => archiveConversation(id) })
@@ -1023,6 +1062,32 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
     }, [loadingMore, apiConversations.length, selectedProjectId])
 
     const totalBatches = Math.ceil(selected.length / EXPORT_OPERATION_BATCH) || 1
+    const stageLabel = fileProgress
+        ? describeFileProgress(fileProgress, exportType, t)
+        : isExport ? t('Fetching conversations') : progress.currentName
+    let stagePercent: number | undefined
+    let stageCount = ''
+    if (fileProgress) {
+        switch (fileProgress.phase) {
+            case 'preparing':
+            case 'writing':
+                stagePercent = fileProgress.total ? fileProgress.completed / fileProgress.total * 100 : 0
+                stageCount = `${fileProgress.completed}/${fileProgress.total}`
+                break
+            case 'compressing':
+                stagePercent = fileProgress.percent
+                stageCount = `${fileProgress.percent}%`
+                break
+        }
+    }
+    else {
+        stagePercent = progress.total ? progress.completed / progress.total * 100 : 0
+        stageCount = `${progress.completed}/${progress.total}`
+    }
+    if (progress.totalBatches > 1) {
+        const batchLabel = t('Batch progress').replace('{{current}}', String(progress.batchIndex + 1)).replace('{{total}}', String(progress.totalBatches))
+        stageCount = stageCount ? `${batchLabel} \u00B7 ${stageCount}` : batchLabel
+    }
 
     // ── API health probe ──────────────────────────────────────────────────────
     type ProbeStatus = null | 'testing' | 'ok' | 'rate_limited' | 'error'
@@ -1185,36 +1250,37 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
                     {t('Batch Note', { n: totalBatches, size: EXPORT_OPERATION_BATCH })}
                 </p>
             )}
-            {processing && (
-                <>
-                    <div className="ce-progress-header">
-                        <span className="ce-progress-name">
-                            {progress.currentStatus === 'rate_limited'
-                                ? `⏳ ${t('Export Rate Limited Wait', { n: progress.rateLimitWaitSecs ?? '…' })}`
-                                : progress.currentName}
-                        </span>
-                        <span className="ce-progress-count">
-                            {progress.totalBatches > 1
-                                ? `${t('Batch progress').replace('{{current}}', String(progress.batchIndex + 1)).replace('{{total}}', String(progress.totalBatches))} \u00B7 ${progress.completed}/${progress.total}`
-                                : `${progress.completed}/${progress.total}`}
-                        </span>
-                        <button
-                            className="ce-button ce-button-red"
-                            style={{ fontSize: '0.75rem', padding: '3px 10px', height: 'auto' }}
-                            title={t('Stop Export Hint')}
-                            onClick={cancelExport}
-                        >
-                            {t('Cancel')}
-                        </button>
-                    </div>
-                    <div className="ce-progress">
-                        <div
-                            className={`ce-progress-bar${progress.currentStatus === 'rate_limited' ? ' ce-progress-bar-waiting' : ''}`}
-                            style={{ width: `${progress.total > 0 ? (progress.completed / progress.total) * 100 : 0}%` }}
-                        />
-                    </div>
-                </>
-            )}
+            <div className="ce-export-progress">
+                {processing && (
+                    <>
+                        <div className="ce-progress-header">
+                            <span className="ce-progress-name" role="status">
+                                {!fileProgress && progress.currentStatus === 'rate_limited'
+                                    ? `⏳ ${t('Export Rate Limited Wait', { n: progress.rateLimitWaitSecs ?? '…' })}`
+                                    : stageLabel}
+                            </span>
+                            <span className="ce-progress-count">{stageCount}</span>
+                            <button
+                                className="ce-button ce-button-red"
+                                style={{ fontSize: '0.75rem', padding: '3px 10px', height: 'auto' }}
+                                title={fileProgress ? t('The current batch will finish before stopping') : undefined}
+                                onClick={cancelExport}
+                            >
+                                {t(fileProgress ? 'Stop after this batch' : 'Cancel')}
+                            </button>
+                        </div>
+                        <div className="ce-progress" role="progressbar" aria-label={stageLabel} aria-valuemin={0} aria-valuemax={100} aria-valuenow={stagePercent}>
+                            <div
+                                className={`ce-progress-bar${!fileProgress && progress.currentStatus === 'rate_limited' ? ' ce-progress-bar-waiting' : ''}${stagePercent === undefined ? ' ce-progress-bar-indeterminate' : ''}`}
+                                style={{ width: stagePercent === undefined ? undefined : `${stagePercent}%` }}
+                            />
+                        </div>
+                    </>
+                )}
+                {!processing && (fileProgress?.phase === 'download-requested' || fileProgress?.phase === 'saved') && (
+                    <p className="ce-batch-note" role="status">{stageLabel}</p>
+                )}
+            </div>
             {!processing && exportReport && (
                 <div className="ce-export-report" role="status">
                     <div className="ce-export-report-header">

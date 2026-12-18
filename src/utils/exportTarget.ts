@@ -2,6 +2,7 @@ import JSZip from 'jszip'
 import { unsafeWindow } from 'vite-plugin-monkey/dist/client'
 import type { ApiConversationWithId } from '../api'
 import { downloadFile } from './download'
+import { sleep } from './utils'
 import { ensureUniqueFileName } from './filename'
 import { addConversationFilesToZip } from './conversationFiles'
 import { addImageFilesToZip } from './imageFiles'
@@ -49,9 +50,19 @@ export function createFolderExportSession(): FolderExportSession {
  * in chatgpt.com's IndexedDB, where the page's own scripts can read it too,
  * and the userscript storage holds JSON only.
  */
-export type ExportTarget =
-    | { kind: 'zip' }
-    | { kind: 'folder', directory: FileSystemDirectoryHandle, session?: FolderExportSession }
+export type ExportFileProgress =
+    | { phase: 'preparing-files' }
+    | { phase: 'preparing', completed: number, total: number }
+    | { phase: 'compressing', percent: number }
+    | { phase: 'finalizing' }
+    | { phase: 'starting-download' }
+    | { phase: 'download-requested' }
+    | { phase: 'writing', completed: number, total: number }
+    | { phase: 'saved' }
+
+export type ExportTarget = (
+    { kind: 'zip' } | { kind: 'folder', directory: FileSystemDirectoryHandle, session?: FolderExportSession }
+) & { onProgress?: (progress: ExportFileProgress) => void }
 
 type DirectoryPicker = (options?: { id?: string, mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>
 
@@ -160,7 +171,9 @@ export async function writeFileToFolder(
     }
 }
 
-export async function downloadZip(zip: JSZip, zipName: string): Promise<void> {
+export async function downloadZip(zip: JSZip, zipName: string, onProgress?: ExportTarget['onProgress']): Promise<void> {
+    onProgress?.({ phase: 'compressing', percent: 0 })
+    let lastPercent = 0
     const blob = await zip.generateAsync({
         type: 'blob',
         // A DOS-made zip makes macOS `unzip` garble non-ASCII file names
@@ -169,8 +182,18 @@ export async function downloadZip(zip: JSZip, zipName: string): Promise<void> {
         compressionOptions: {
             level: 9,
         },
-    })
+    }, onProgress
+        ? ({ percent }) => {
+                const wholePercent = Math.floor(percent)
+                if (wholePercent === lastPercent) return
+                lastPercent = wholePercent
+                onProgress(wholePercent === 100 ? { phase: 'finalizing' } : { phase: 'compressing', percent: wholePercent })
+            }
+        : undefined)
+    onProgress?.({ phase: 'starting-download' })
+    if (onProgress) await sleep(1)
     downloadFile(zipName, 'application/zip', blob)
+    onProgress?.({ phase: 'download-requested' })
 }
 
 export interface BuiltConversationFile {
@@ -218,9 +241,15 @@ export async function runBatchExport({
     const zipAssets = new Map<string, string>()
     const zipFiles: ConversationFiles = new Map()
 
-    for (const conversation of conversations) {
+    const { onProgress } = target
+    const phase = isFolder ? 'writing' : 'preparing'
+    const total = conversations.length
+    onProgress?.({ phase, completed: 0, total })
+    for (const [index, conversation] of conversations.entries()) {
+        if (onProgress) await sleep(1)
         // Avoid rewriting a conversation already successfully written in this export run
         if (conversation.id && writtenIds.has(conversation.id)) {
+            onProgress?.({ phase, completed: index + 1, total })
             continue
         }
 
@@ -272,13 +301,15 @@ export async function runBatchExport({
                 break
             }
         }
+        onProgress?.({ phase, completed: index + 1, total })
     }
 
     if (!isFolder && succeeded.length > 0) {
         addImageFilesToZip(zip!, zipAssets)
         addConversationFilesToZip(zip!, zipFiles)
-        await downloadZip(zip!, zipName)
+        await downloadZip(zip!, zipName, onProgress)
     }
 
+    if (isFolder && !failed.length && succeeded.length) onProgress?.({ phase: 'saved' })
     return { succeeded, failed, abortedByFatalError, skippedFiles }
 }

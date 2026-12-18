@@ -175,10 +175,14 @@ interface MessageMeta {
     /** Interactive replies, whose `parts` hold widget markup only ChatGPT can render */
     model_dil_v2?: {
         /** ChatGPT's own Markdown version of the reply */
+        code?: string
+        constants?: unknown
+        requiredComponents?: unknown
         fallbackMarkdown?: string
         appData?: {
             opGenui?: {
                 /** What each widget loaded, keyed by widget id */
+                modelDataBindings?: unknown
                 componentResults?: Record<string, InteractiveComponentResult | null>
             }
         }
@@ -189,6 +193,10 @@ export interface InteractiveComponentResult {
     /** Such as `AsyncImage`, `Link` or `Cite` */
     componentName?: string
     state?: {
+        url?: string
+        title?: string
+        file_name?: string
+        items?: Array<{ url?: string, title?: string, source_label?: string }>
         /** Images an `AsyncImage` found for its query */
         images?: Array<ImageSearchResult & { image_search_query?: string }>
     }
@@ -826,6 +834,15 @@ export async function fetchConversation(chatId: string): Promise<ApiConversation
     }
 }
 
+/** Download the conversation API body without JSON decoding or added fields. */
+export async function fetchRawConversation(chatId: string): Promise<Blob> {
+    const url = chatId.startsWith('__share__')
+        ? shareConversationApi(chatId.replace('__share__', ''))
+        : conversationApi(chatId)
+    const response = await fetchApiResponse(url)
+    return response.blob()
+}
+
 export async function fetchProjects(): Promise<ApiProjectInfo[]> {
     let cursor: number | null = null
     const allItems: ApiGizmo[] = []
@@ -1023,6 +1040,11 @@ function logRateLimitHeaders(response: Response) {
 }
 
 async function fetchApi<T>(url: string, options?: RequestInit): Promise<T> {
+    const response = await fetchApiResponse(url, options)
+    return response.json()
+}
+
+async function fetchApiResponse(url: string, options?: RequestInit): Promise<Response> {
     const accessToken = await getAccessToken()
     const accountId = await getTeamAccountId()
 
@@ -1044,7 +1066,7 @@ async function fetchApi<T>(url: string, options?: RequestInit): Promise<T> {
         }
         throw new Error(response.statusText)
     }
-    return response.json()
+    return response
 }
 
 /**
@@ -1209,6 +1231,7 @@ export function shouldSkipMessageInExport(message?: ConversationNodeMessage): bo
 }
 
 export interface ProcessConversationOptions {
+    preserveCardReplies?: boolean
     enableThinking?: boolean
     /** Show each Canvas version where it appeared, labeled in the export's language. The JSON exports leave it out and keep the raw messages. */
     canvasLabels?: CanvasLabels
@@ -1226,7 +1249,7 @@ export function processConversation(conversation: ApiConversationWithId, options
     const mapping = options?.canvasLabels ? replayCanvases(flagged, startNodeId, options.canvasLabels) : flagged
     const conversationNodes = extractConversationResult(mapping, startNodeId)
     const { model, modelSlug } = extractModel(mapping, conversationNodes)
-    const mergedConversationNodes = mergeContinuationNodes(conversationNodes)
+    const mergedConversationNodes = mergeContinuationNodes(conversationNodes, options?.preserveCardReplies)
 
     if (options?.enableThinking) {
         attachThinkingToNodes(mapping, mergedConversationNodes, startNodeId)
@@ -1380,7 +1403,7 @@ function getInteractiveFallbackParts(message: ConversationNodeMessage): string[]
     return [leading + markdown.replaceAll(/<escape>([\s\S]*?)<\/escape>/g, '$1') + trailing]
 }
 
-function mergeContinuationNodes(nodes: ConversationNode[]): ConversationNode[] {
+function mergeContinuationNodes(nodes: ConversationNode[], preserveCardReplies = false): ConversationNode[] {
     const result: ConversationNode[] = []
     // Merged nodes whose text ends with a Canvas block
     const endsWithCanvas = new Set<ConversationNode>()
@@ -1393,6 +1416,7 @@ function mergeContinuationNodes(nodes: ConversationNode[]): ConversationNode[] {
             // task. Those stay unmerged.
             && prevNode.message.recipient === 'all' && node.message.recipient === 'all'
             && prevNode.message.content.content_type === 'text' && node.message.content.content_type === 'text'
+            && !(preserveCardReplies && (prevNode.message.metadata?.model_dil_v2?.code || node.message.metadata?.model_dil_v2?.code))
             // Each run of a scheduled task is its own reply.
             && !node.message.metadata?.automation_id
         ) {

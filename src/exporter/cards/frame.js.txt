@@ -1,0 +1,119 @@
+(() => {
+    const renderer = window.ChatExportDilRender
+    const root = document.getElementById('cards')
+    const code = document.getElementById('worker-code').content.textContent
+    const workerUrl = URL.createObjectURL(new Blob([renderer.source(), '\n', code], { type: 'text/javascript' }))
+    const worker = new Worker(workerUrl)
+    URL.revokeObjectURL(workerUrl)
+    const style = document.createElement('style')
+    style.textContent = `${renderer.CARD_CSS}${renderer.LIVE_CSS}
+        .dil-root.live { display: flow-root; }
+        .dil-root.live > * { margin-block: 0 0.75rem; }
+        .dil-root.live > :last-child { margin-block-end: 0; }
+        [data-theme="dark"] .dil-root { color: #ececec; }
+        [data-theme="dark"] .card { background-color: #303030; border-color: #585858; }
+        [data-theme="dark"] .caption, [data-theme="dark"] .c-secondary { color: #b4b4b4; }
+        [data-theme="dark"] .link, [data-theme="dark"] .cite { color: #c7c7c7; }
+        [data-theme="dark"] :is(.codeblk, .img-ph) { color: #ececec; background-color: #303030; }
+        [data-theme="dark"] :is(.seg-opt, .cb-live, .rb-live) { color: #ececec; }
+        [data-theme="dark"] :is(.seg-opt.on, .select-input, .input) { color: #0d0d0d; }
+    `
+    document.head.append(style)
+
+    const tags = new Set('div span p h1 h2 h3 h4 h5 h6 button input select option textarea label strong em b i u s code pre hr br details summary table caption thead tbody tr th td ol ul li blockquote mark img a svg g path rect circle ellipse line polyline polygon text tspan title desc defs clipPath mask pattern linearGradient radialGradient stop use math semantics mrow annotation mi mn mo mtext mspace mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd'.split(' '))
+    const attributes = new Set('class style title alt role type disabled checked selected value placeholder min max step tabindex colspan rowspan data-on data-value data-form data-submit data-fill viewBox preserveAspectRatio x y x1 y1 x2 y2 width height rx ry cx cy r points d fill stroke stroke-width stroke-linecap stroke-linejoin fill-rule fill-opacity stroke-opacity opacity transform text-anchor dominant-baseline font-size offset stop-color stop-opacity clip-path mask id encoding display'.split(' '))
+    const localResource = /^url\(#[\w-]+\)$/
+    const raster = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[\w+/=]+$/i
+
+    // Worker output is untrusted even though the renderer normally escapes model text.
+    function safeMarkup(html) {
+        const template = document.createElement('template')
+        template.innerHTML = html
+        for (const element of template.content.querySelectorAll('*')) {
+            if (!tags.has(element.localName)) {
+                element.remove()
+                continue
+            }
+            for (const { name, value } of [...element.attributes]) {
+                if (name.startsWith('aria-')) continue
+                if (name === 'href' && element.localName === 'a' && /^(?:https?:\/\/|mailto:)/i.test(value)) continue
+                if (name === 'src' && element.localName === 'img' && raster.test(value)) continue
+                if ((name === 'href' || name === 'xlink:href') && element.localName === 'use' && /^#[\w-]+$/.test(value)) continue
+                if (!attributes.has(name) || (/url\s*\(|image-set\s*\(|\\/i.test(value) && !localResource.test(value))) element.removeAttribute(name)
+            }
+            if (element.localName === 'a' && element.hasAttribute('href')) {
+                element.target = '_blank'
+                element.rel = 'noopener noreferrer'
+            }
+        }
+        return template.innerHTML
+    }
+
+    let request = 0
+    let pending = 0
+    let timeout
+    let stopped = false
+    let typing = null
+    const size = () => parent.postMessage({ type: 'card-height', height: Math.ceil(root.getBoundingClientRect().height) }, '*')
+    const fail = () => {
+        if (stopped) return
+        stopped = true
+        clearTimeout(timeout)
+        worker.terminate()
+        parent.postMessage({ type: 'card-failed' }, '*')
+    }
+    const run = (data) => {
+        if (stopped) return
+        if (request === pending) timeout = setTimeout(fail, 3000)
+        worker.postMessage({ ...data, request: ++request })
+    }
+    worker.addEventListener('error', fail)
+    worker.addEventListener('message', ({ data }) => {
+        if (stopped || data?.request !== request) return
+        if (data.failed || typeof data.html !== 'string' || !data.html || data.html.length > 1_000_000) return fail()
+        pending = request
+        clearTimeout(timeout)
+        renderer.morph(root, safeMarkup(data.html), typing)
+        typing = null
+        size()
+    })
+    window.addEventListener('message', ({ source, data }) => {
+        if (source === parent && data?.type === 'open-card' && request === 0) run({ program: data.program })
+    })
+    new ResizeObserver(() => {
+        if (pending > 0) size()
+    }).observe(root)
+
+    const sendEvent = (index, value) => {
+        if (/^\d+$/.test(index ?? '')) run({ handler: Number(index), value })
+    }
+    const fire = (control, rawValue) => {
+        const value = rawValue === undefined ? undefined : JSON.parse(rawValue)
+        sendEvent(control.dataset.on, value)
+    }
+    root.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-submit]')
+        if (button && !button.disabled) sendEvent(button.closest('[data-form]')?.dataset.form)
+        const control = event.target.closest('[data-on]')
+        if (control && !control.matches('input, select, textarea, :disabled')) fire(control, control.dataset.value)
+    })
+    root.addEventListener('input', ({ target }) => {
+        if (target.matches('input, textarea') && target.hasAttribute('data-on')) {
+            typing = target
+            sendEvent(target.dataset.on, target.type === 'range' ? Number(target.value) : target.value)
+        }
+    })
+    root.addEventListener('change', ({ target }) => {
+        if (target.matches('select[data-on]')) fire(target, target.options[target.selectedIndex]?.dataset.value)
+    })
+    root.addEventListener('keydown', (event) => {
+        if (['Enter', ' '].includes(event.key) && event.target.matches('div[data-on][role]')) {
+            event.preventDefault()
+            event.target.click()
+        }
+        if (event.key === 'Enter' && !event.isComposing && event.target.matches('input[data-on]')) {
+            const form = event.target.closest('[data-form]')
+            if (form && !form.querySelector('[data-submit]')?.disabled) sendEvent(form.dataset.form)
+        }
+    })
+})()

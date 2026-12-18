@@ -1,0 +1,38 @@
+/* The worker has no DOM or network access. Each worker receives one message's program. */
+const renderer = globalThis.ChatExportDilRender
+const send = globalThis.postMessage.bind(globalThis)
+// oxlint-disable-next-line no-new-func -- The CSP-restricted worker is the only place card programs run.
+const execute = (code, scope) => new Function(...Object.keys(scope), code)(...Object.values(scope))
+const state = new Map()
+const defaults = new Map()
+const live = {
+    handlers: [],
+    refs: [],
+    get(key, value) {
+        defaults.set(key, value)
+        return state.has(key) ? state.get(key) : value
+    },
+    set(key, next) {
+        const current = state.has(key) ? state.get(key) : defaults.get(key)
+        state.set(key, typeof next === 'function' ? next(current) : next)
+    },
+}
+let program
+
+const image = src => typeof src === 'string' && /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[\w+/=]+$/i.test(src) ? src : undefined
+
+globalThis.onmessage = ({ data }) => {
+    const { request, handler, value } = data
+    try {
+        if (!program) program = data.program
+        else live.handlers[handler]?.(value)
+        live.handlers.length = 0
+        const tree = renderer.evaluate(program, execute, { live })
+        const html = renderer.toHtml(tree, { live: true, math: renderer.mathml, image })
+        if (!html.trim()) throw new Error('The reply did not render')
+        send({ request, html })
+    }
+    catch {
+        send({ request, failed: true })
+    }
+}

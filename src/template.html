@@ -2,54 +2,9 @@
 <html lang="{{lang}}" data-theme="{{theme}}">
 <head>
     <meta charset="UTF-8" />
-    <link rel="icon" href="https://chat.openai.com/favicon.ico" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{{title}}</title>
-    <link
-        rel="stylesheet"
-        href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.12.0/styles/github-dark.min.css"
-        integrity="sha384-wH75j6z1lH97ZOpMOInqhgKzFkAInZPPSPlZpYKYTOqsaizPvhQZmAtLcPKXpLyH"
-        crossorigin="anonymous"
-    >
-    <script
-        defer
-        src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.12.0/highlight.min.js"
-        integrity="sha384-wjfDDhOPPdjtva8vWBhWeVprSpmxisEu5aYT3q1JyACqXpdKpo3PWZTMVq24MBix"
-        crossorigin="anonymous"
-    ></script>
-    <link
-        rel="stylesheet"
-        href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.19.1/katex.min.css"
-        integrity="sha384-WwGtaC6ywCHxA5cstpj/3+xIZvTez8dq2IcBQaXRkenHZ7FVVq1ZROtURwfbtTlG"
-        crossorigin="anonymous"
-    >
-    <script
-        defer
-        src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.19.1/katex.min.js"
-        integrity="sha384-a1WQdjRj162i159OYq041X6I4K8NenkrI09LlPmiHg0YOb7CR+wJOraXwK9abpnE"
-        crossorigin="anonymous"
-    ></script>
-    <script
-        defer
-        src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.19.1/contrib/auto-render.min.js"
-        integrity="sha384-bjyGPfbij8/NDKJhSGZNP/khQVgtHUE5exjm4Ydllo42FwIgYsdLO2lXGmRBf5Mz"
-        crossorigin="anonymous"
-    ></script>
-    <script>
-        document.addEventListener("DOMContentLoaded", function() {
-            if (window.hljs) window.hljs.highlightAll()
-            if (window.renderMathInElement) {
-                renderMathInElement(document.body, {
-                    delimiters: [
-                        { left: "\\[", right: "\\]", display: true },
-                        { left: "\\(", right: "\\)", display: false }
-                    ],
-                    throwOnError: false,
-                    ignoredClasses: ["no-katex"]
-                })
-            }
-        })
-    </script>
+    {{head}}
 
     <style>
         :root {
@@ -543,6 +498,12 @@
             margin-top: 2em;
         }
 
+        .ce-rendered-reply iframe {
+            display: block;
+            width: 100%;
+            border: 0;
+        }
+
         .attachments {
             list-style: none;
             margin: 0.5rem 0 0;
@@ -601,53 +562,7 @@
     </div>
 
 
-    <script>
-        function toggleDarkMode(mode) {
-            const html = document.querySelector('html');
-            const isDarkMode = html.getAttribute('data-theme') === 'dark';
-            const newMode = mode || (isDarkMode ? 'light' : 'dark');
-            if (newMode !== 'dark' && newMode !== 'light') return;
-            html.setAttribute('data-theme', newMode);
-
-            const url = new URL(window.location);
-            url.searchParams.set('theme', newMode);
-            window.history.replaceState({}, '', url);
-        }
-        function toggleWidthMode(mode) {
-            const body = document.querySelector('body');
-            const widthToggleButton = document.querySelector('.width-toggle');
-            const isWide = body.getAttribute('data-width') === 'wide';
-            const newWidthMode = mode || (isWide ? 'narrow' : 'wide');
-            if (newWidthMode !== 'narrow' && newWidthMode !== 'wide') return;
-            body.setAttribute('data-width', newWidthMode);
-
-            const url = new URL(window.location);
-            url.searchParams.set('width', newWidthMode);
-            window.history.replaceState({}, '', url);
-
-            // Update the icon based on the current mode
-            const narrowIcon = widthToggleButton.querySelector('.narrow');
-            const expandIcon = widthToggleButton.querySelector('.expand');
-
-            if (newWidthMode === 'wide') {
-                expandIcon.style.display = "none";
-                narrowIcon.style.display = "block";
-            } else {
-                expandIcon.style.display = "block";
-                narrowIcon.style.display = "none";
-            }
-        }
-
-        const urlParams = new URLSearchParams(window.location.search);
-        const theme = urlParams.get('theme');
-        const width = urlParams.get('width');
-
-        if (theme) toggleDarkMode(theme);
-        if (width) toggleWidthMode(width);
-
-        document.querySelector('.toggle').addEventListener('click', () => toggleDarkMode());
-        document.querySelector('.width-toggle').addEventListener('click', () => toggleWidthMode());
-    </script>
+    {{scripts}}
 </body>
 
 </html>

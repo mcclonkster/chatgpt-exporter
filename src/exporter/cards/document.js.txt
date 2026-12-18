@@ -1,0 +1,46 @@
+(() => {
+    const source = document.getElementById('interactive-card-frame').content.textContent
+    function renderReply(reply) {
+        const program = JSON.parse(reply.querySelector('template').content.textContent)
+        const fallback = reply.querySelector('.ce-rendered-fallback')
+        const status = reply.querySelector('[role="status"]')
+        const frame = document.createElement('iframe')
+        frame.title = reply.dataset.cardTitle
+        frame.setAttribute('sandbox', 'allow-scripts allow-popups allow-popups-to-escape-sandbox')
+        frame.style.height = '1px'
+        frame.style.visibility = 'hidden'
+        const listener = new AbortController()
+        let timeout
+        const fail = () => {
+            frame.remove()
+            listener.abort()
+            clearTimeout(timeout)
+            fallback.hidden = false
+            status.hidden = false
+        }
+        timeout = setTimeout(fail, 5000)
+        window.addEventListener('message', (event) => {
+            if (event.source !== frame.contentWindow) return
+            if (event.data?.type === 'card-failed') fail()
+            if (event.data?.type === 'card-height' && Number.isFinite(event.data.height) && event.data.height > 0) {
+                clearTimeout(timeout)
+                frame.style.height = `${Math.min(event.data.height + 4, 100_000)}px`
+                frame.style.visibility = ''
+                fallback.hidden = true
+            }
+        }, { signal: listener.signal })
+        frame.addEventListener('load', () => frame.contentWindow?.postMessage({ type: 'open-card', program }, '*'), { once: true })
+        frame.srcdoc = source
+        reply.append(frame)
+    }
+
+    // Load replies near the reader without launching every worker in a long chat at once.
+    const visible = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+            if (!entry.isIntersecting) continue
+            visible.unobserve(entry.target)
+            renderReply(entry.target)
+        }
+    }, { rootMargin: '600px 0px' })
+    for (const reply of document.querySelectorAll('.ce-rendered-reply')) visible.observe(reply)
+})()

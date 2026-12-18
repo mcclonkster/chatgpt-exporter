@@ -293,4 +293,50 @@ describe('export All conversation-list load', () => {
         expect(listError()).toBe('')
         expect(conversationTitles()).toEqual(['p1'])
     })
+
+    it.each([
+        { value: 'today', label: 'Updated Today', expected: ['today'] },
+        { value: 'yesterday', label: 'Updated Yesterday', expected: ['yesterday'] },
+        { value: 'week', label: 'Updated This Week', expected: ['today', 'yesterday', 'last-week'] },
+    ])('replaces the selection with conversations matching $label', async ({ value, label, expected }) => {
+        const now = new Date(2026, 10, 5, 12).getTime()
+        vi.spyOn(Date, 'now').mockReturnValue(now)
+        const times = [
+            ['old', now - 8 * 24 * 60 * 60 * 1000],
+            ['today', now],
+            ['yesterday', new Date(2026, 10, 4, 12).getTime()],
+            ['last-week', now - 6 * 24 * 60 * 60 * 1000],
+        ] as const
+        stubApi({ list: [page(times.map(([id, time]) => ({ ...item(id), update_time: new Date(time).toISOString() })))] })
+        await openDialog()
+        await checkFirstConversation()
+
+        const select = document.body.querySelector<HTMLSelectElement>('.ce-toolbar-status')!
+        expect([...select.options].find(option => option.value === value)?.textContent).toBe(label)
+        select.value = value
+        await fire(select)
+
+        const checkedTitles = conversationRows()
+            .filter(row => row.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked)
+            .map(row => row.querySelector('.ce-checkbox-label')?.textContent)
+        expect(checkedTitles).toEqual(expected)
+    })
+
+    it('applies update-date selection only to the loaded search results', async () => {
+        const now = new Date(2026, 11, 5, 12).getTime()
+        vi.spyOn(Date, 'now').mockReturnValue(now)
+        stubApi({ list: [page(['match', 'other'].map(id => ({ ...item(id), update_time: new Date(now).toISOString() })))] })
+        await openDialog()
+        const search = document.body.querySelector<HTMLInputElement>('input[type="search"]')!
+        search.value = 'match'
+        await fire(search)
+
+        const select = document.body.querySelector<HTMLSelectElement>('.ce-toolbar-status')!
+        select.value = 'today'
+        await fire(select)
+
+        expect(conversationTitles()).toEqual(['match'])
+        expect(counter()).toBe('1 / 1')
+        expect(conversationRows()[0].querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true)
+    })
 })

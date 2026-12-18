@@ -1,6 +1,7 @@
 import JSZip from 'jszip'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ApiConversationWithId } from '../src/api'
+import type { ExportFileProgress } from '../src/utils/exportTarget'
 
 const downloadFile = vi.hoisted(() => vi.fn())
 
@@ -26,6 +27,8 @@ vi.mock('../src/utils/download', async importOriginal => ({
 }))
 
 const { exportAllToJson } = await import('../src/exporter/json')
+
+afterEach(() => downloadFile.mockClear())
 
 describe('exportAllToJson', () => {
     it('archives each raw conversation as is', async () => {
@@ -53,5 +56,40 @@ describe('exportAllToJson', () => {
         const files = Object.values(zip.files)
         expect(files).toHaveLength(1)
         expect(JSON.parse(await files[0].async('string'))).toEqual(raw)
+    })
+
+    it('reports file preparation, compression and browser handoff without changing JSON contents', async () => {
+        const conversations = ['one', 'two'].map(id => ({
+            id,
+            title: 'Example',
+            create_time: 1,
+            update_time: 2,
+            current_node: null,
+            mapping: {},
+            unknown_field: { keep: [false, null, 'example'] },
+        })) as unknown as ApiConversationWithId[]
+        const progress: ExportFileProgress[] = []
+
+        await exportAllToJson('{title}', conversations, [], undefined, 1, 1, {
+            kind: 'zip',
+            onProgress: event => progress.push(event),
+        })
+
+        expect(progress.filter(event => event.phase === 'preparing')).toEqual([
+            { phase: 'preparing', completed: 0, total: 2 },
+            { phase: 'preparing', completed: 1, total: 2 },
+            { phase: 'preparing', completed: 2, total: 2 },
+        ])
+        const percentages = progress.filter(event => event.phase === 'compressing').map(event => event.percent)
+        expect(percentages[0]).toBe(0)
+        expect(percentages.every((percent, index) => percent >= 0 && percent < 100 && (index === 0 || percent > percentages[index - 1]))).toBe(true)
+        expect(progress.slice(-3)).toEqual([
+            { phase: 'finalizing' },
+            { phase: 'starting-download' },
+            { phase: 'download-requested' },
+        ])
+        const zip = await JSZip.loadAsync(await downloadFile.mock.calls[0][2].arrayBuffer())
+        expect(JSON.parse(await zip.file('Example.json')!.async('string'))).toEqual(conversations[0])
+        expect(JSON.parse(await zip.file('Example (1).json')!.async('string'))).toEqual(conversations[1])
     })
 })
