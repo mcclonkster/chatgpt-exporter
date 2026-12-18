@@ -61,6 +61,10 @@ English &nbsp;&nbsp;|&nbsp;&nbsp; [Français](./README_FR.md) &nbsp;&nbsp;|&nbsp
 - HTML (Snapshot) — an offline snapshot of the open conversation, including supported Intelligent UI graphics and visible control values. Controls are frozen. Images or embedded content that cannot be copied may be missing.
 - JSON (OpenAI official format, TavernAI/SillyTavern and Ooba)
 
+Under a single answer, **Copy reply** copies the text and formatting already on the page, including tables, links and supported control values. It does not fetch the chat, follow links or open widgets. Images and embedded media are represented by labels, not downloaded. Unloaded tabs, files and hidden content may be missing. The receiving app chooses rich or plain text.
+
+The **JSON** button beside **Copy reply** is separate. In a saved chat, it asks before fetching the entire conversation from ChatGPT, then downloads only the matching assistant message records, including available widget data. Cancel to avoid the request. The file can contain private metadata. The optional message timestamp setting can independently load the conversation, even if you never use these buttons.
+
 Use **Export All** to export many conversations at once.
 
 In **Export All → Select...**, choose **Updated Today**, **Updated Yesterday**, or **Updated This Week** to select conversations by their update date, regardless of previous exports. Today and yesterday use your local calendar days; this week means the rolling last seven days. These actions replace the selection within the currently loaded, search-filtered list; they do not export automatically.

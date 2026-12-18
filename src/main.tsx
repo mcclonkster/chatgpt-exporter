@@ -4,6 +4,7 @@ import { fetchConversation } from './api'
 import { getChatIdFromUrl, isSharePage } from './page'
 import { watchTemporaryChatId } from './temporaryChat'
 import { Menu } from './ui/Menu'
+import { mountReplyActions } from './ui/ReplyActions'
 import { onloadSafe } from './utils/utils'
 
 import './i18n'
@@ -85,6 +86,12 @@ function main() {
             sentinel.on(`div[role="presentation"] > .w-full > div >.flex.w-full`, (target) => {
                 target.prepend(getMenuContainer())
             })
+        }
+
+        // ChatGPT recycles the toolbar as answers scroll into view.
+        for (const selector of ['[data-talvt-turn-state="complete"] .turn-action-controls', '[data-testid="copy-turn-action-button"]']) {
+            sentinel.on(selector, mountReplyActions)
+            document.querySelectorAll(selector).forEach(mountReplyActions)
         }
 
         watchMessageTimestamps()

@@ -1,3 +1,46 @@
+.ce-reply-actions {
+    display: inline-flex;
+    align-items: center;
+    color: var(--ce-text-secondary);
+    font-size: 0.8125rem;
+    position: relative;
+}
+
+.ce-reply-actions button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0 7px;
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+.ce-reply-actions button:hover,
+.ce-reply-actions button:focus-visible {
+    background: var(--ce-hover);
+    color: var(--ce-text-primary);
+}
+
+.ce-reply-actions button:disabled {
+    cursor: progress;
+}
+
+.ce-reply-actions [role="status"]:not(:empty) {
+    position: absolute;
+    inset-block-end: 100%;
+    inset-inline-start: 0;
+    width: max-content;
+    max-width: min(16rem, 70vw);
+    background: var(--ce-menu-surface);
+    border: 1px solid var(--ce-menu-border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    color: var(--ce-text-primary);
+    z-index: 1;
+}
+
 .ce-timestamp {
     display: block;
     width: 100%;
