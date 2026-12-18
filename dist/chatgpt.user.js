@@ -3,7 +3,7 @@
 // @name:zh-CN         ChatGPT Exporter
 // @name:zh-TW         ChatGPT Exporter
 // @namespace          pionxzh
-// @version            2.42.1
+// @version            2.44.0
 // @author             pionxzh
 // @description        Export ChatGPT conversations with one click — backup & share effortlessly!
 // @description:zh-CN  一键导出 ChatGPT 对话，轻松备份与分享
@@ -21,6 +21,8 @@
 // @match              https://chatgpt.com/
 // @match              https://chatgpt.com/?*
 // @match              https://chatgpt.com/c/*
+// @match              https://chatgpt.com/dots
+// @match              https://chatgpt.com/dots/*
 // @match              https://chatgpt.com/g/*
 // @match              https://chatgpt.com/gpts
 // @match              https://chatgpt.com/gpts/*
@@ -30,12 +32,13 @@
 // @require            https://cdn.jsdelivr.net/npm/@zumer/snapdom@2.24.10/dist/snapdom.js
 // @grant              GM_deleteValue
 // @grant              GM_getValue
+// @grant              GM_setClipboard
 // @grant              GM_setValue
 // @grant              unsafeWindow
 // @run-at             document-end
 // ==/UserScript==
 
-(function(jszip, _zumer_snapdom) {
+(function(_zumer_snapdom, jszip) {
 	"use strict";
 	var __create$1 = Object.create;
 	var __defProp$1 = Object.defineProperty;
@@ -550,8 +553,147 @@
 	var KEY_EXPORTED_UPDATE_TIMES = "exporter:exported_update_times";
 	var KEY_EXPORTED_UPDATE_TIMES_BY_FORMAT = "exporter:exported_update_times_by_format";
 	var KEY_EXPORT_TO_FOLDER = "exporter:export_to_folder";
+	var DOT_CHAT_ID_PREFIX = "__dot__";
+	var PAGE_SIZE = 32;
+	var DotExportError = class extends Error {};
+	async function loadDotConversation(dotId, request) {
+		try {
+			const dot = await request(`/tbo/${encodeURIComponent(dotId)}`);
+			if (!dot?.messaging_room_id) throw new DotExportError("This Dot conversation has no messages to export.");
+			const roomPath = `/messaging/rooms/${encodeURIComponent(dot.messaging_room_id)}`;
+			const room = await request(roomPath);
+			if (!Array.isArray(room?.members)) throw new TypeError("The Dot room has no member data.");
+			const dotSenders = new Set(room.members.filter((member) => member.aeon_id).map((member) => member.account_user_id));
+			if (!room.members.some((member) => member.aeon_id === dot.id && member.account_user_id)) throw new Error("The Dot is missing from the room members.");
+			const history = await loadHistory(dotId, roomPath, request);
+			const root = {
+				id: "__dot_root__",
+				children: []
+			};
+			const nodes = [root];
+			let parent = root;
+			for (const item of history) {
+				if (item.deleted_at || item.role !== "user" && item.role !== "assistant") continue;
+				const message = toConversationMessage(item, dotSenders, dot.display_name);
+				if (!message) continue;
+				const node = {
+					id: message.id,
+					parent: parent.id,
+					children: [],
+					message
+				};
+				parent.children.push(node.id);
+				nodes.push(node);
+				parent = node;
+			}
+			if (parent === root) throw new DotExportError("This Dot conversation has no messages to export.");
+			const id = `${DOT_CHAT_ID_PREFIX}${dotId}`;
+			return {
+				id,
+				conversation_id: id,
+				dot_room_id: dot.messaging_room_id,
+				title: dot.display_name || "Dot conversation",
+				create_time: Date.parse(room.created_at) / 1e3,
+				update_time: Date.parse(room.updated_at) / 1e3,
+				current_node: parent.id,
+				mapping: Object.fromEntries(nodes.map((node) => [node.id, node])),
+				moderation_results: [],
+				is_archived: false
+			};
+		} catch (error) {
+			if (error instanceof DotExportError) throw error;
+			throw new DotExportError("Could not load the full Dot conversation history.", { cause: error });
+		}
+	}
+	var historyCache = new Map();
+	var historyRequests = new Map();
+	function loadHistory(dotId, roomPath, request) {
+		let pending = historyRequests.get(dotId);
+		if (!pending) {
+			pending = fetchHistory(roomPath, request, historyCache.get(dotId) ?? []).then((history) => {
+				historyCache.set(dotId, history);
+				return history;
+			}).finally(() => historyRequests.delete(dotId));
+			historyRequests.set(dotId, pending);
+		}
+		return pending;
+	}
+	async function fetchHistory(roomPath, request, cached) {
+		const known = new Set(cached.map((item) => item.id));
+		const pages = [];
+		const seenMessages = new Set();
+		const seenCursors = new Set();
+		const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
+		while (true) {
+			const page = await request(`${roomPath}/messages?${query}`);
+			if (!Array.isArray(page?.items) || page.items.some((item) => !item?.id)) throw new Error("Invalid Dot history page.");
+			pages.push(page.items.filter((item) => {
+				if (seenMessages.has(item.id)) return false;
+				seenMessages.add(item.id);
+				return true;
+			}));
+			if (page.items.some((item) => known.has(item.id))) break;
+			const before = page.prev_cursor ?? page.items[0]?.id;
+			if (!before) break;
+			if (seenCursors.has(before)) throw new Error("The Dot history cursor repeated.");
+			seenCursors.add(before);
+			query.set("before", before);
+		}
+		const fetched = pages.reverse().flat();
+		const start = fetched.length ? cached.findIndex((item) => item.id === fetched[0].id) : -1;
+		return start < 0 ? fetched : [...cached.slice(0, start), ...fetched];
+	}
+	function toConversationMessage(item, dotSenders, dotName) {
+		const files = [];
+		const parts = [];
+		const text = item.content?.text?.trim() ? item.content.text : item.preview;
+		if (text?.trim()) parts.push(text);
+		for (const attachment of item.content?.attachments ?? []) {
+			const { file_id: id, file } = attachment;
+			if (attachment.type !== "file" || !id || !file) continue;
+			if (file.mime_type?.startsWith("image/")) parts.push({
+				content_type: "image_asset_pointer",
+				asset_pointer: `sediment://${id}`,
+				height: file.image_metadata?.height ?? 0,
+				width: file.image_metadata?.width ?? 0,
+				size_bytes: 0,
+				fovea: 0
+			});
+			else if (file.name) files.push({
+				id,
+				name: file.name,
+				mime_type: file.mime_type
+			});
+		}
+		if (parts.length === 0 && files.length === 0) return null;
+		const fromDot = item.role === "assistant" || dotSenders.has(item.account_user_id);
+		return {
+			id: item.id,
+			author: fromDot ? {
+				role: "assistant",
+				name: dotName || void 0,
+				metadata: {}
+			} : {
+				role: "user",
+				metadata: {}
+			},
+			content: parts.length === 1 && typeof parts[0] === "string" ? {
+				content_type: "text",
+				parts: [parts[0]]
+			} : {
+				content_type: "multimodal_text",
+				parts
+			},
+			metadata: files.length ? { attachments: files } : void 0,
+			create_time: Date.parse(item.created_at) / 1e3,
+			update_time: Date.parse(item.updated_at) / 1e3,
+			status: "finished_successfully",
+			weight: 1
+		};
+	}
 	var _GM_deleteValue = (() => typeof GM_deleteValue != "undefined" ? GM_deleteValue : void 0)();
 	var _GM_getValue = (() => typeof GM_getValue != "undefined" ? GM_getValue : void 0)();
+	var _GM_setClipboard = (() => typeof GM_setClipboard != "undefined" ? GM_setClipboard : void 0)();
 	var _GM_setValue = (() => typeof GM_setValue != "undefined" ? GM_setValue : void 0)();
 	var _unsafeWindow = (() => typeof unsafeWindow != "undefined" ? unsafeWindow : void 0)();
 	function getBase64FromImg(el) {
@@ -576,6 +718,20 @@
 		if (match) return match[1];
 		return null;
 	}
+	function isDotPage() {
+		return /^\/dots(?:\/|$)/i.test(location.pathname);
+	}
+	function getDotIdFromUrl() {
+		const id = /^\/dots\/([a-z0-9_-]+(?:~[a-z0-9_-]+)?)\/?$/i.exec(location.pathname)?.[1];
+		if (!id || [
+			"home",
+			"start",
+			"new",
+			"claim-email",
+			"approve"
+		].includes(id.toLowerCase())) return null;
+		return id;
+	}
 	function isTemporaryChat() {
 		return new URLSearchParams(location.search).get("temporary-chat") === "true";
 	}
@@ -597,6 +753,7 @@
 		return defaultAvatar;
 	}
 	function checkIfConversationStarted() {
+		if (isDotPage()) return getDotIdFromUrl() !== null;
 		return Array.from(document.querySelectorAll(["[data-testid^=\"conversation-turn-\"]", "[data-chatgpt-conversation-selection-target] [data-chatgpt-search-message-ids]"].join(", "))).some((el) => el.offsetHeight > 0);
 	}
 	function isCompleteConversation(conversation) {
@@ -9169,6 +9326,11 @@
 	});
 	var accountsCheckApi = urlcat(apiUrl, "/accounts/check/v4-2023-04-27");
 	async function getCurrentChatId() {
+		if (isDotPage()) {
+			const dotId = getDotIdFromUrl();
+			if (!dotId) throw new DotExportError("Please start a conversation first");
+			return `${DOT_CHAT_ID_PREFIX}${dotId}`;
+		}
 		if (isSharePage()) {
 			const shareId = getChatIdFromUrl();
 			if (!shareId) throw new Error("No share id found.");
@@ -9190,21 +9352,29 @@
 	async function downloadApiFile(url) {
 		const details = await fetchApi(url);
 		if (details.status === "error") throw new Error(details.error_message || details.error_code);
-		const response = await fetch(details.download_url);
+		return downloadFileContents(details.download_url, details.file_name);
+	}
+	async function downloadFileContents(url, fileName, fileId = null) {
+		const response = await fetch(url);
 		if (!response.ok) throw new Error(`Download failed with status ${response.status}`);
-		let fileId = null;
-		try {
-			fileId = new URL(details.download_url, baseUrl).searchParams.get("id");
+		if (!fileId) try {
+			fileId = new URL(url, baseUrl).searchParams.get("id");
 		} catch {}
 		return {
 			blob: await response.blob(),
-			fileName: details.file_name,
+			fileName,
 			fileId,
 			contentType: response.headers.get("content-type")
 		};
 	}
-	function fetchAttachmentFile(fileId) {
-		return downloadApiFile(fileDownloadApi(fileId));
+	async function fetchAttachmentFile(fileId, dotRoomId) {
+		if (!dotRoomId) return downloadApiFile(fileDownloadApi(fileId));
+		const file = await fetchApi(urlcat(apiUrl, "/messaging/rooms/:roomId/files/:fileId", {
+			roomId: dotRoomId,
+			fileId
+		}));
+		if (!file.download_url) throw new Error("The Dot attachment has no download URL.");
+		return downloadFileContents(file.download_url, file.name, file.file_id);
 	}
 	function fetchSandboxFile(conversationId, messageId, link) {
 		const path = SandboxLinkRegex.exec(link)?.[1];
@@ -9224,17 +9394,17 @@
 	function getConversationId(conversation) {
 		return conversation.id ?? conversation.conversation_id;
 	}
-	async function fetchImage(src, conversationId, messageId) {
+	async function fetchImage(src, conversationId, messageId, dotRoomId) {
 		const pointer = ImagePointerRegex.exec(src)?.[1];
 		const isSandbox = isSandboxLink(src);
 		if (!pointer && !isSandbox) return null;
 		if (isSandbox && (!conversationId || !messageId)) return null;
-		const cacheKey = isSandbox ? `${conversationId}/${messageId}/${src}` : src;
+		const cacheKey = isSandbox ? `${conversationId}/${messageId}/${src}` : dotRoomId ? `${dotRoomId}/${src}` : src;
 		const cached = await getCachedImage(cacheKey);
 		if (cached) return cached;
 		let file;
 		try {
-			file = pointer ? await fetchAttachmentFile(pointer) : await fetchSandboxFile(conversationId, messageId, src);
+			file = pointer ? await fetchAttachmentFile(pointer, dotRoomId) : await fetchSandboxFile(conversationId, messageId, src);
 		} catch (error) {
 			console.error("Failed to fetch image asset", error);
 			return null;
@@ -9360,9 +9530,10 @@
 	}
 	function replaceImageAssets(conversation) {
 		const conversationId = getConversationId(conversation);
-		return replaceImageSources(conversation, (src, { messageId }) => fetchImage(src, conversationId, messageId));
+		return replaceImageSources(conversation, (src, { messageId }) => fetchImage(src, conversationId, messageId, conversation.dot_room_id));
 	}
 	async function fetchConversation(chatId) {
+		if (chatId.startsWith("__dot__")) return loadDotConversation(chatId.slice(DOT_CHAT_ID_PREFIX.length), (path) => fetchApi(`${apiUrl}${path}`));
 		if (chatId.startsWith("__share__")) {
 			const id = chatId.replace("__share__", "");
 			return {
@@ -9375,86 +9546,116 @@
 			...await fetchApi(conversationApi(chatId))
 		};
 	}
-	async function fetchRawConversation(chatId) {
-		return (await fetchApiResponse(chatId.startsWith("__share__") ? shareConversationApi(chatId.replace("__share__", "")) : conversationApi(chatId))).blob();
-	}
-	async function fetchProjects() {
+	async function fetchProjects(signal) {
 		let cursor = null;
-		const allItems = [];
+		const seen = new Set();
+		const projects = new Map();
 		while (true) {
-			const { items, cursor: nextCursor = null } = await fetchApi(projectsApi(cursor));
+			const url = projectsApi(cursor);
+			signal?.throwIfAborted();
+			const { items, cursor: nextCursor = null } = await fetchApi(url, { signal });
+			signal?.throwIfAborted();
 			cursor = nextCursor;
-			allItems.push(...items);
+			for (const { gizmo: { gizmo } } of items) projects.set(gizmo.id, gizmo);
 			if (nextCursor === null) break;
+			if (seen.has(nextCursor)) throw new Error("Repeated project list cursor");
+			seen.add(nextCursor);
 		}
-		return allItems.map((gizmo) => gizmo.gizmo.gizmo);
+		return [...projects.values()];
 	}
-	async function fetchConversations(offset = 0, limit = 20, project = null) {
-		if (project) return fetchProjectConversations(project, offset, limit);
-		return fetchApi(conversationsApi(offset, limit));
+	function validateConversationItems(items) {
+		if (!Array.isArray(items) || items.some((item) => !item || typeof item.id !== "string" || !item.id)) throw new Error("Invalid conversation list items");
 	}
-	async function fetchProjectConversations(project, cursor = 0, limit = 20) {
-		const { items, cursor: nextCursor } = await fetchApi(projectConversationsApi(project, cursor, limit));
+	function fetchConversations(offset = 0, limit = 20, signal) {
+		return fetchApi(conversationsApi(offset, limit), { signal });
+	}
+	async function fetchConversationsPage(offset, limit, signal) {
+		const page = await fetchConversations(offset, limit, signal);
+		signal?.throwIfAborted();
+		validateConversationItems(page?.items);
+		if (page.total !== null && (!Number.isSafeInteger(page.total) || page.total < 0)) throw new Error("Invalid conversation list total");
+		const hasMore = page.items.length > 0 && page.total !== null && page.total > offset + page.items.length;
 		return {
-			has_missing_conversations: false,
-			items,
-			limit,
-			offset: typeof cursor === "number" ? cursor : 0,
-			total: null,
-			cursor: nextCursor ?? null
+			items: page.items,
+			hasMore
 		};
 	}
-	async function fetchConversationsPage(project, offset, limit) {
-		return fetchConversations(offset, limit, project);
+	async function fetchProjectConversationsPage(project, cursor, limit, signal) {
+		const page = await fetchApi(projectConversationsApi(project, cursor ?? 0, Math.min(limit, 50)), { signal });
+		signal?.throwIfAborted();
+		validateConversationItems(page?.items);
+		if (page.cursor != null && typeof page.cursor !== "string") throw new Error("Invalid project conversation cursor");
+		return {
+			items: page.items,
+			cursor: page.items.length > 0 ? page.cursor ?? null : null
+		};
 	}
-	async function fetchAllConversations(project = null, maxConversations = 1e3, onBatch, onHasMore, onError) {
-		const conversations = [];
-		const limit = project === null ? 100 : 50;
-		let offset = 0;
-		let cursor = 0;
-		while (true) try {
-			const result = project === null ? await fetchConversations(offset, limit) : await fetchProjectConversations(project, cursor, limit);
-			if (!result.items) {
-				console.warn("fetchAllConversations received no items at offset:", offset);
-				break;
-			}
-			conversations.push(...result.items);
-			if (result.items.length === 0) break;
-			onBatch?.(result.items);
-			if (result.total == null && result.cursor == null) break;
-			if (result.total !== null && offset + limit >= result.total) break;
-			if (conversations.length >= maxConversations) break;
-			if (result.cursor != null) cursor = result.cursor;
-			else offset += limit;
-		} catch (error) {
-			console.error("Error fetching conversations batch:", error);
-			onError?.(error);
-			break;
+	function newConversations(items, loadedIds, limit = 1e400) {
+		const batch = [];
+		for (const item of items) {
+			if (loadedIds.has(item.id)) continue;
+			if (batch.length === limit) return {
+				items: batch,
+				truncated: true
+			};
+			loadedIds.add(item.id);
+			batch.push(item);
 		}
-		const result = conversations.slice(0, maxConversations);
-		onHasMore?.(result.length >= maxConversations);
-		return result;
+		return {
+			items: batch,
+			truncated: false
+		};
 	}
-	async function fetchHiddenProjectConversations(projects, inMainList, maxConversations, onBatch) {
-		const found = [];
-		for (const project of projects) {
-			let cursor = 0;
-			let firstPage = true;
-			while (found.length < maxConversations) {
-				const page = await fetchProjectConversations(project.id, cursor, 50);
-				const items = page.items ?? [];
-				const missing = items.filter((c) => !inMainList(c.id));
-				if (firstPage && items.length > 0 && missing.length === 0) break;
-				firstPage = false;
-				if (missing.length > 0) {
-					found.push(...missing);
-					onBatch?.(missing);
-				}
-				if (items.length === 0 || page.cursor == null) break;
-				cursor = page.cursor;
-			}
+	function advanceProjectCursor(project, cursor) {
+		if (cursor !== null && project.seenCursors.has(cursor)) {
+			project.cursor = null;
+			return new Error("Repeated project conversation cursor");
 		}
-		return found;
+		project.cursor = cursor;
+		if (cursor !== null) project.seenCursors.add(cursor);
+	}
+	async function fetchConversationListPage(project, loadedIds, limit, signal) {
+		if (project === null) {
+			const page = await fetchConversationsPage(loadedIds.size, 100, signal);
+			const { items, truncated } = newConversations(page.items, loadedIds, limit);
+			if (page.hasMore && items.length === 0) return {
+				items,
+				hasMore: true,
+				error: new Error("Conversation list did not advance")
+			};
+			return {
+				items,
+				hasMore: page.hasMore || truncated
+			};
+		}
+		const page = await fetchProjectConversationsPage(project.id, project.cursor, limit, signal);
+		const { items } = newConversations(page.items, loadedIds);
+		const error = advanceProjectCursor(project, page.cursor);
+		return {
+			items,
+			hasMore: project.cursor !== null,
+			error
+		};
+	}
+	async function fetchHiddenProjectConversations(scan, mainIds, maxConversations, onBatch, signal) {
+		let loaded = 0;
+		while (loaded < maxConversations && scan.pending.length > 0) {
+			const project = scan.pending[0];
+			const page = await fetchProjectConversationsPage(project.id, project.cursor, 50, signal);
+			const missing = page.items.filter(({ id }) => !mainIds.has(id));
+			if (project.cursor === null && missing.length === 0) {
+				scan.pending.shift();
+				continue;
+			}
+			const { items } = newConversations(missing, scan.loadedIds);
+			if (items.length > 0) {
+				loaded += items.length;
+				onBatch(items);
+			}
+			const error = advanceProjectCursor(project, page.cursor);
+			if (project.cursor === null) scan.pending.shift();
+			if (error) throw error;
+		}
 	}
 	async function archiveConversation(chatId) {
 		const { success } = await fetchApi(conversationApi(chatId), {
@@ -9478,9 +9679,10 @@
 		constructor(retryAfterHeader) {
 			super("Too Many Requests (429)");
 			this.name = "RateLimitError";
-			const secs = retryAfterHeader != null ? Number.parseInt(retryAfterHeader, 10) : NaN;
-			this.retryAfterFromServer = Number.isFinite(secs) && secs > 0;
-			this.retryAfterMs = this.retryAfterFromServer ? secs * 1e3 : 3e4;
+			const header = retryAfterHeader?.trim() ?? "";
+			const wait = /^\d+$/.test(header) ? Number(header) * 1e3 : /^[a-z]{3}, /i.test(header) ? Date.parse(header) - Date.now() : NaN;
+			this.retryAfterFromServer = Number.isFinite(wait) && wait > 0;
+			this.retryAfterMs = this.retryAfterFromServer ? wait : 3e4;
 		}
 	};
 	var RATE_LIMIT_HEADERS = [
@@ -9506,6 +9708,7 @@
 	async function fetchApiResponse(url, options) {
 		const accessToken = await getAccessToken();
 		const accountId = await getTeamAccountId();
+		options?.signal?.throwIfAborted();
 		const response = await fetch(url, {
 			...options,
 			headers: {
@@ -9536,22 +9739,16 @@
 			const val = response.headers.get(h);
 			if (val != null) rateLimitHeaders[h] = val;
 		}
-		if (!response.ok) {
-			if (response.status === 429) {
-				const secs = response.headers.get("retry-after");
-				return {
-					ok: false,
-					retryAfterMs: secs ? Number.parseInt(secs, 10) * 1e3 : 6e4,
-					rateLimitHeaders
-				};
-			}
+		if (response.status === 429) {
+			const error = new RateLimitError(response.headers.get("Retry-After"));
 			return {
-				ok: false,
+				status: "rate_limited",
+				retryAfterMs: error.retryAfterFromServer ? error.retryAfterMs : void 0,
 				rateLimitHeaders
 			};
 		}
 		return {
-			ok: true,
+			status: response.ok ? "ok" : "error",
 			rateLimitHeaders
 		};
 	}
@@ -10218,6 +10415,10 @@
 		"Save to Folder": "حفظ في مجلد",
 		"Save to Folder Description": "اكتب الملفات مباشرةً في المجلد الذي تختاره، مع استبدال النسخ القديمة، بدلًا من تنزيل ملف ZIP. تتضمن أسماء الملفات معرّف المحادثة، فتحتفظ كل محادثة بملف واحد.",
 		"Export Failed": "تعذّر التصدير: {{error}}",
+		"Library Load Failed": "تعذّر تحميل {{library}}، لذا لا يمكن التصدير. ربما تحظر شبكتك cdn.jsdelivr.net. إذا كنت تستخدم وكيلًا أو VPN، فمرّر jsdelivr.net عبره، ثم أعد تثبيت السكربت.",
+		"Screenshot Unavailable for Dot": "لقطة الشاشة غير متاحة لمحادثات Dot.",
+		"This Dot conversation has no messages to export.": "لا تحتوي محادثة Dot هذه على رسائل للتصدير.",
+		"Could not load the full Dot conversation history.": "تعذّر تحميل سجل محادثة Dot بالكامل.",
 		"Shift Select Hint": "نصيحة: اضغط Shift مع النقر لتحديد نطاق",
 		Export: "تصدير",
 		Error: "خطأ",
@@ -10229,14 +10430,12 @@
 		"Export Dialog Title": "تصدير المحادثات",
 		"Invalid File Format": "تنسيق الملف غير صالح",
 		"Export from official export file": "تصدير من ملف التصدير الرسمي",
-		"Export from API": "تصدير من واجهة برمجة التطبيقات (API)",
 		"Available variables": "المتغيرات المتاحة",
 		"Conversation Timestamp": "الطابع الزمني للمحادثة",
 		"Conversation Timestamp Description": "سيظهر في الصفحة.",
 		"Enable on HTML": "تفعيل في ملفات HTML",
 		"Enable on Markdown": "تفعيل في ملفات Markdown",
 		"Use 24-hour format": "استخدام تنسيق 24 ساعةً (مثال: 23:59)",
-		"Export Format": "تنسيق التصدير",
 		"Export Metadata": "تصدير البيانات الوصفية",
 		"Export Metadata Description": "إضافة البيانات الوصفية إلى ملفات Markdown و HTML المُصدَّرة.",
 		"Export Thinking Process": "تصدير عملية التفكير",
@@ -10265,16 +10464,13 @@
 		"Please start a conversation first": "يرجى بدء محادثة أولًا.",
 		"Temporary chat could not be captured": "تعذّر قراءة هذه المحادثة المؤقتة. ربما بدأت قبل تحميل المُصدِّر. يمكنك مع ذلك تصديرها كلقطة شاشة PNG.",
 		"Select Project": "تحديد مشروع",
-		"(no project)": "(بدون مشروع)",
 		"Export All Limit": "حد تصدير الكل",
 		"Export All Limit Description": "حدِّد أقصى عدد من المحادثات يُحمَّل. تعمل عمليات التصدير على دفعات من 100 محادثة للبقاء ضمن حدود معدل واجهة برمجة التطبيقات.",
-		"Select a source to load conversations": "حدِّد مشروعًا أعلاه لتحميل المحادثات.",
 		Search: "بحث",
 		"No results": "لا توجد نتائج",
 		"Batch progress": "الدفعة {{current}} من {{total}}",
 		"All conversations": "جميع المحادثات",
 		"Load more conversations": "تحميل {{n}} أخرى",
-		"Load more conversations remaining": "تحميل {{n}} أخرى · المتبقي {{remaining}}",
 		"Export Complete": "تم التصدير",
 		"Export Cancelled": "أُلغي التصدير",
 		"Export Stopped": "توقّف التصدير",
@@ -10319,6 +10515,129 @@
 		"Batch Note": "عدد التنزيلات: {{n}} · {{size}} محادثة لكل تنزيل",
 		"Export Rate Limited Wait": "تم تقييد الطلبات · انتظار {{n}} ث"
 	};
+	var de_default = {
+		title: "ChatGPT Exporter",
+		ExportHelper: "Exportieren",
+		Setting: "Einstellungen",
+		Language: "Sprache",
+		"Copy Text": "Text kopieren",
+		"Copied!": "Kopiert!",
+		Screenshot: "Screenshot",
+		Markdown: "Markdown",
+		HTML: "HTML",
+		JSON: "JSON",
+		Archive: "Archivieren",
+		Save: "Speichern",
+		Delete: "Löschen",
+		Cancel: "Abbrechen",
+		"Select All": "Alle auswählen",
+		"Select...": "Auswählen...",
+		"Select Not Exported": "Nicht exportierte auswählen",
+		"Select Updated": "Aktualisierte auswählen",
+		"Select Not Exported or Updated": "Nicht exportierte oder aktualisierte auswählen",
+		"Save to Folder": "In Ordner speichern",
+		"Save to Folder Description": "Die Dateien direkt in einem ausgewählten Ordner speichern und ältere Kopien ersetzen, statt eine ZIP-Datei herunterzuladen. Die Dateinamen enthalten die Chat-ID, sodass für jede Unterhaltung eine Datei erhalten bleibt.",
+		"Export Failed": "Export fehlgeschlagen: {{error}}",
+		"Library Load Failed": "{{library}} wurde nicht geladen, daher ist dieser Export nicht möglich. Möglicherweise blockiert dein Netzwerk cdn.jsdelivr.net. Wenn du einen Proxy oder VPN nutzt, leite den Datenverkehr zu jsdelivr.net darüber und installiere das Skript erneut.",
+		"Screenshot Unavailable for Dot": "Screenshots sind für Dot-Unterhaltungen nicht verfügbar.",
+		"This Dot conversation has no messages to export.": "Diese Dot-Unterhaltung enthält keine Nachrichten zum Exportieren.",
+		"Could not load the full Dot conversation history.": "Der vollständige Verlauf der Dot-Unterhaltung konnte nicht geladen werden.",
+		"Shift Select Hint": "Tipp: Umschalttaste gedrückt halten und klicken, um einen Bereich auszuwählen",
+		Export: "Exportieren",
+		Error: "Fehler",
+		Loading: "Wird geladen",
+		Preview: "Vorschau",
+		"File Name": "Dateiname",
+		"Export All": "Alle exportieren",
+		"Exporter Settings": "Exporteinstellungen",
+		"Export Dialog Title": "Unterhaltungen exportieren",
+		"Invalid File Format": "Ungültiges Dateiformat",
+		"Export from official export file": "Aus offizieller Exportdatei exportieren",
+		"Available variables": "Verfügbare Variablen",
+		"Conversation Timestamp": "Zeitstempel der Unterhaltung",
+		"Conversation Timestamp Description": "Wird auf der Seite angezeigt.",
+		"Enable on HTML": "Für HTML-Dateien aktivieren",
+		"Enable on Markdown": "Für Markdown-Dateien aktivieren",
+		"Use 24-hour format": "24-Stunden-Format verwenden (z. B. 23:59)",
+		"Export Metadata": "Metadaten exportieren",
+		"Export Metadata Description": "Metadaten zu exportierten Markdown- und HTML-Dateien hinzufügen.",
+		"Export Thinking Process": "Denkprozess exportieren",
+		"Export Thinking Process Description": "Den Denk- und Schlussfolgerungsprozess des Modells in exportierte Markdown- und HTML-Dateien aufnehmen.",
+		"Export Sources": "Quellen exportieren",
+		"Export Sources Description": "Die am Ende jeder Antwort angezeigte Quellenliste in exportierte Markdown- und HTML-Dateien aufnehmen.",
+		"Prompt Headings": "Überschriften für Prompts",
+		"Prompt Headings Description": "In Markdown-Exporten die ersten Wörter jedes Prompts als Überschrift verwenden, damit die Dokumentgliederung deine Prompts statt „Du“ und „ChatGPT“ auflistet.",
+		"Prompt Heading Fallback": "Prompt {{n}}",
+		Images: "Bilder",
+		"Images Description": "Legt fest, wie Bilder in Markdown- und JSON-Exporten (ZIP) gespeichert werden. Werden sie weggelassen, zeigt Markdown stattdessen [image] an. HTML bettet Bilder immer ein.",
+		"Images Embed": "In die Datei einbetten (base64)",
+		"Images Omit": "Bilder weglassen",
+		"Images Files": "Als separate Dateien speichern (.zip)",
+		"Export Files": "Dateien speichern",
+		"Export Files Description": "Von dir hochgeladene und von ChatGPT erstellte Dateien, etwa PDF- oder DOCX-Dateien, in einem Dateiordner in Markdown- und JSON-Exporten (ZIP) speichern.",
+		Sources: "Quellen",
+		"Canvas Created": "Canvas: {{title}}",
+		"Canvas Updated": "Canvas: {{title}} (bearbeitet)",
+		"Canvas Edit Unavailable": "Diese Bearbeitung konnte nicht auf den vorherigen Text angewendet werden. Daher wird nur der neue Text angezeigt.",
+		"OpenAI Official Format": "Offizielles OpenAI-Format",
+		"Conversation Archive Alert": "Möchtest du wirklich alle ausgewählten Unterhaltungen archivieren?",
+		"Conversation Archived Message": "Alle ausgewählten Unterhaltungen wurden archiviert. Lade die Seite neu, um die Änderungen zu sehen.",
+		"Conversation Delete Alert": "Möchtest du wirklich alle ausgewählten Unterhaltungen löschen?",
+		"Conversation Deleted Message": "Alle ausgewählten Unterhaltungen wurden gelöscht. Lade die Seite neu, um die Änderungen zu sehen.",
+		"Please start a conversation first": "Starte zuerst eine Unterhaltung.",
+		"Temporary chat could not be captured": "Dieser temporäre Chat konnte nicht gelesen werden. Möglicherweise wurde er gestartet, bevor das Exportskript geladen wurde. Du kannst ihn weiterhin als PNG-Screenshot exportieren.",
+		"Select Project": "Projekt auswählen",
+		"Export All Limit": "Limit für Gesamtexport",
+		"Export All Limit Description": "Maximale Anzahl zu ladender Unterhaltungen festlegen. Exporte erfolgen in Gruppen von je 100 Unterhaltungen, um die API-Anfragelimits einzuhalten.",
+		Search: "Suchen",
+		"No results": "Keine Ergebnisse",
+		"Batch progress": "Stapel {{current}}/{{total}}",
+		"All conversations": "Alle Unterhaltungen",
+		"Load more conversations": "{{n}} weitere laden",
+		"Export Complete": "Export abgeschlossen",
+		"Export Cancelled": "Export abgebrochen",
+		"Export Stopped": "Export gestoppt",
+		"Export Stopped Reason": "Der Export wurde nach diesem Fehler gestoppt: {{error}}",
+		"Export Report Total": "Unterhaltungen insgesamt: {{n}}",
+		"Export Report Succeeded": "Erfolgreich exportiert: {{n}}",
+		"Export Report Failed": "Fehlgeschlagen: {{n}}",
+		"Export Report All Succeeded": "Alle {{n}} Unterhaltungen wurden erfolgreich exportiert.",
+		"Export Report Failed Records": "Fehlgeschlagene Einträge:",
+		"Export Report Title Label": "Titel",
+		"Export Report Id Label": "ID",
+		"Export Report Reason Label": "Grund",
+		"Export Report File Label": "Datei",
+		"Export Report Files Skipped": "Nicht gespeicherte Dateien: {{n}}",
+		"Export Report Files Skipped Records": "Nicht gespeicherte Dateien:",
+		"Files Not Saved": "Einige Dateien konnten nicht gespeichert werden. Der Export behält ihre ursprünglichen Links bei.\n\n{{list}}",
+		"Download Failures JSON": "Fehlerliste herunterladen (JSON)",
+		"Download Failures TXT": "Fehlerliste herunterladen (TXT)",
+		"List Rate Limited Wait": "API-Anfragelimit erreicht · {{n}} s warten und erneut versuchen",
+		"List Rate Limited": "API-Anfragelimit erreicht · später erneut versuchen",
+		"List Load Failed": "Unterhaltungen konnten nicht geladen werden",
+		"List Column Title": "Titel",
+		"List Column Created": "Erstellt",
+		"List Column Updated": "Aktualisiert",
+		"Created Time": "Erstellt: {{time}}",
+		"Updated Time": "Aktualisiert: {{time}}",
+		Starred: "Favoriten",
+		"Select by Export Status": "Unterhaltungen nach Exportstatus auswählen",
+		"Stop Export Hint": "Export stoppen. Bereits heruntergeladene Stapel bleiben erhalten.",
+		"Export In Progress": "Export läuft",
+		"Close During Export Hint": "Klicke auf „Abbrechen“, um den Export zu stoppen",
+		Close: "Schließen",
+		Add: "Hinzufügen",
+		Remove: "Entfernen",
+		"Test API": "API testen",
+		"Test API Description": "Prüfen, ob die API derzeit Anfragen begrenzt",
+		"Test API Headers": "Header zum Anfragelimit: {{headers}}",
+		"Test API Testing": "Wird getestet…",
+		"Test API Ready": "API bereit",
+		"Test API Rate Limited": "Anfragelimit erreicht",
+		"Test API Rate Limited Wait": "Anfragelimit erreicht · {{n}} s warten",
+		"Batch Note": "{{n}} Downloads · je {{size}} Unterhaltungen",
+		"Export Rate Limited Wait": "Anfragelimit erreicht · Wartezeit {{n}} s"
+	};
 	var en_default = {
 		title: "ChatGPT Exporter",
 		ExportHelper: "Export",
@@ -10357,6 +10676,10 @@
 		"Save to Folder": "Save to Folder",
 		"Save to Folder Description": "Write the files straight into a folder you choose, replacing older copies, instead of downloading a ZIP. File names include the chat id, so each conversation keeps one file.",
 		"Export Failed": "Export failed: {{error}}",
+		"Library Load Failed": "{{library}} did not load, so this export cannot run. Your network may be blocking cdn.jsdelivr.net. If you use a proxy or VPN, send jsdelivr.net through it, then reinstall the script.",
+		"Screenshot Unavailable for Dot": "Screenshot is not available for Dot conversations.",
+		"This Dot conversation has no messages to export.": "This Dot conversation has no messages to export.",
+		"Could not load the full Dot conversation history.": "Could not load the full Dot conversation history.",
 		"Shift Select Hint": "Tip: Shift+click to select a range",
 		Export: "Export",
 		Error: "Error",
@@ -10368,14 +10691,12 @@
 		"Export Dialog Title": "Export Conversations",
 		"Invalid File Format": "Invalid File Format",
 		"Export from official export file": "Export from official export file",
-		"Export from API": "Export from API",
 		"Available variables": "Available variables",
 		"Conversation Timestamp": "Conversation Timestamp",
 		"Conversation Timestamp Description": "Will show on the page.",
 		"Enable on HTML": "Enable on HTML files",
 		"Enable on Markdown": "Enable on Markdown files",
 		"Use 24-hour format": "Use 24-hour format (eg. 23:59)",
-		"Export Format": "Export Format",
 		"Export Metadata": "Export Metadata",
 		"Export Metadata Description": "Add metadata to exported Markdown and HTML files.",
 		"Export Thinking Process": "Export Thinking Process",
@@ -10405,10 +10726,8 @@
 		"Please start a conversation first": "Please start a conversation first.",
 		"Temporary chat could not be captured": "This temporary chat could not be read. It may have started before the exporter was loaded. You can still export it as a PNG screenshot.",
 		"Select Project": "Select Project",
-		"(no project)": "(no project)",
 		"Export All Limit": "Export All Limit",
 		"Export All Limit Description": "Set the maximum number of conversations to load. Exports run in waves of 100 conversations to stay within API rate limits.",
-		"Select a source to load conversations": "Select a project above to load conversations.",
 		Search: "Search",
 		"No results": "No results",
 		"Batch progress": "Batch {{current}}/{{total}}",
@@ -10425,7 +10744,6 @@
 		"The current batch will finish before stopping": "The current batch will finish before stopping.",
 		"All conversations": "All conversations",
 		"Load more conversations": "Load {{n}} more",
-		"Load more conversations remaining": "Load {{n}} more · {{remaining}} left",
 		"Export Complete": "Export complete",
 		"Export Cancelled": "Export cancelled",
 		"Export Stopped": "Export stopped",
@@ -10493,6 +10811,10 @@
 		"Save to Folder": "Guardar en una carpeta",
 		"Save to Folder Description": "Escribe los archivos directamente en la carpeta que elijas, reemplazando las copias anteriores, en lugar de descargar un ZIP. Los nombres incluyen el id del chat, así que cada conversación conserva un solo archivo.",
 		"Export Failed": "La exportación falló: {{error}}",
+		"Library Load Failed": "{{library}} no se cargó, así que no se puede exportar. Es posible que tu red bloquee cdn.jsdelivr.net. Si usas un proxy o una VPN, haz que jsdelivr.net pase por ella y vuelve a instalar el script.",
+		"Screenshot Unavailable for Dot": "La captura de pantalla no está disponible para las conversaciones de Dot.",
+		"This Dot conversation has no messages to export.": "Esta conversación de Dot no tiene mensajes para exportar.",
+		"Could not load the full Dot conversation history.": "No se pudo cargar el historial completo de la conversación de Dot.",
 		"Shift Select Hint": "Consejo: Shift+clic para seleccionar un rango",
 		Export: "Exportar",
 		Error: "Error",
@@ -10504,14 +10826,12 @@
 		"Export Dialog Title": "Exportar Conversaciones",
 		"Invalid File Format": "Formato de archivo inválido",
 		"Export from official export file": "Exportar desde archivo de exportación oficial",
-		"Export from API": "Exportar desde API",
 		"Available variables": "Variables Disponibles",
 		"Conversation Timestamp": "Marca de Tiempo",
 		"Conversation Timestamp Description": "Aparecerá en la página.",
 		"Enable on HTML": "Habilitar en archivos HTML",
 		"Enable on Markdown": "Habilitar en archivos Markdown",
 		"Use 24-hour format": "Usar formato de 24 horas (ej. 23:59)",
-		"Export Format": "Formato de Exportación",
 		"Export Metadata": "Exportar Metadatos",
 		"Export Metadata Description": "Añadir Metadatos a los archivos Markdown y HTML exportados.",
 		"Export Thinking Process": "Exportar Proceso de Pensamiento",
@@ -10540,16 +10860,13 @@
 		"Please start a conversation first": "Por favor empieza una conversación antes.",
 		"Temporary chat could not be captured": "No se pudo leer este chat temporal. Es posible que haya comenzado antes de que se cargara el exportador. Aún puedes exportarlo como una captura de pantalla PNG.",
 		"Select Project": "Seleccionar proyecto",
-		"(no project)": "(sin proyecto)",
 		"Export All Limit": "Límite de Exportar Todos",
 		"Export All Limit Description": "Establece el número máximo de conversaciones a cargar en el diálogo 'Exportar Todos'.",
-		"Select a source to load conversations": "Selecciona un proyecto arriba para cargar conversaciones.",
 		Search: "Buscar",
 		"No results": "Sin resultados",
 		"Batch progress": "Lote {{current}}/{{total}}",
 		"All conversations": "Todas las conversaciones",
 		"Load more conversations": "Cargar {{n}} más",
-		"Load more conversations remaining": "Cargar {{n}} más · quedan {{remaining}}",
 		"Export Complete": "Exportación completada",
 		"Export Cancelled": "Exportación cancelada",
 		"Export Stopped": "Exportación detenida",
@@ -10617,6 +10934,10 @@
 		"Save to Folder": "Enregistrer dans un dossier",
 		"Save to Folder Description": "Écrit les fichiers directement dans le dossier choisi, en remplaçant les anciennes copies, au lieu de télécharger un ZIP. Les noms incluent l’id du chat, chaque conversation garde donc un seul fichier.",
 		"Export Failed": "L’export a échoué : {{error}}",
+		"Library Load Failed": "{{library}} n’a pas pu être chargé, l’export est donc impossible. Votre réseau bloque peut-être cdn.jsdelivr.net. Si vous utilisez un proxy ou un VPN, faites passer jsdelivr.net par celui-ci, puis réinstallez le script.",
+		"Screenshot Unavailable for Dot": "La capture d’écran n’est pas disponible pour les conversations Dot.",
+		"This Dot conversation has no messages to export.": "Cette conversation Dot ne contient aucun message à exporter.",
+		"Could not load the full Dot conversation history.": "Impossible de charger l’historique complet de la conversation Dot.",
 		"Shift Select Hint": "Astuce : Maj+clic pour sélectionner une plage",
 		Export: "Exporter",
 		Error: "Erreur",
@@ -10628,14 +10949,12 @@
 		"Export Dialog Title": "Exporter les conversations",
 		"Invalid File Format": "Format de fichier invalide",
 		"Export from official export file": "Exporter depuis un fichier officiel",
-		"Export from API": "Exporter depuis l'API",
 		"Available variables": "Variables disponibles",
 		"Conversation Timestamp": "Horodatage de la conversation",
 		"Conversation Timestamp Description": "S'affichera sur la page.",
 		"Enable on HTML": "Activer sur les fichiers HTML",
 		"Enable on Markdown": "Activer sur les fichiers Markdown",
 		"Use 24-hour format": "Utiliser le format 24 heures (ex. 23:59)",
-		"Export Format": "Format d'exportation",
 		"Export Metadata": "Exporter les métadonnées",
 		"Export Metadata Description": "Ajouter des métadonnées aux fichiers Markdown et HTML exportés.",
 		"Export Thinking Process": "Exporter le processus de réflexion",
@@ -10664,16 +10983,13 @@
 		"Please start a conversation first": "Veuillez commencer une conversation d'abord.",
 		"Temporary chat could not be captured": "Ce chat éphémère n'a pas pu être lu. Il a peut-être commencé avant le chargement de l'exportateur. Vous pouvez toujours l'exporter en capture d'écran PNG.",
 		"Select Project": "Sélectionner un projet",
-		"(no project)": "(aucun projet)",
 		"Export All Limit": "Limite d'Exportation Multiple",
 		"Export All Limit Description": "Définit le nombre maximal de conversations à charger dans la boîte de dialogue 'Tout exporter'.",
-		"Select a source to load conversations": "Sélectionnez un projet ci-dessus pour charger les conversations.",
 		Search: "Rechercher",
 		"No results": "Aucun résultat",
 		"Batch progress": "Lot {{current}}/{{total}}",
 		"All conversations": "Toutes les conversations",
 		"Load more conversations": "Charger {{n}} de plus",
-		"Load more conversations remaining": "Charger {{n}} de plus · {{remaining}} restantes",
 		"Export Complete": "Export terminé",
 		"Export Cancelled": "Export annulé",
 		"Export Stopped": "Export interrompu",
@@ -10741,6 +11057,10 @@
 		"Save to Folder": "Simpan ke folder",
 		"Save to Folder Description": "Tulis file langsung ke folder pilihan Anda, menggantikan salinan lama, alih-alih mengunduh ZIP. Nama file menyertakan id chat, jadi setiap percakapan hanya punya satu file.",
 		"Export Failed": "Ekspor gagal: {{error}}",
+		"Library Load Failed": "{{library}} gagal dimuat, jadi ekspor tidak bisa dijalankan. Jaringan Anda mungkin memblokir cdn.jsdelivr.net. Jika Anda memakai proxy atau VPN, arahkan jsdelivr.net melaluinya, lalu pasang ulang skripnya.",
+		"Screenshot Unavailable for Dot": "Tangkapan layar tidak tersedia untuk percakapan Dot.",
+		"This Dot conversation has no messages to export.": "Percakapan Dot ini tidak memiliki pesan untuk diekspor.",
+		"Could not load the full Dot conversation history.": "Tidak dapat memuat seluruh riwayat percakapan Dot.",
 		"Shift Select Hint": "Tips: Shift+klik untuk memilih rentang",
 		Export: "Ekspor",
 		Error: "Kesalahan",
@@ -10752,14 +11072,12 @@
 		"Export Dialog Title": "Ekspor Percakapan",
 		"Invalid File Format": "Format File Tidak Valid",
 		"Export from official export file": "Ekspor dari file ekspor resmi",
-		"Export from API": "Ekspor dari API",
 		"Available variables": "Variabel yang Tersedia",
 		"Conversation Timestamp": "Timestamp Percakapan",
 		"Conversation Timestamp Description": "Akan ditampilkan pada halaman.",
 		"Enable on HTML": "Aktifkan pada file HTML",
 		"Enable on Markdown": "Aktifkan pada file Markdown",
 		"Use 24-hour format": "Gunakan format 24 jam (contohnya: 23:59)",
-		"Export Format": "Format Ekspor",
 		"Export Metadata": "Ekspor Metada",
 		"Export Metadata Description": "Tambahkan metadata ke file Markdown dan HTML yang diekspor.",
 		"Export Thinking Process": "Ekspor Proses Berpikir",
@@ -10788,16 +11106,13 @@
 		"Please start a conversation first": "Harap mulai percakapan terlebih dahulu.",
 		"Temporary chat could not be captured": "Obrolan sementara ini tidak dapat dibaca. Mungkin obrolan dimulai sebelum pengekspor dimuat. Anda masih dapat mengekspornya sebagai tangkapan layar PNG.",
 		"Select Project": "Pilih Proyek",
-		"(no project)": "(tidak ada proyek)",
 		"Export All Limit": "Batas Ekspor Semua",
 		"Export All Limit Description": "Atur jumlah maksimum percakapan yang akan dimuat dalam dialog 'Ekspor Semua'.",
-		"Select a source to load conversations": "Pilih proyek di atas untuk memuat percakapan.",
 		Search: "Cari",
 		"No results": "Tidak ada hasil",
 		"Batch progress": "Kelompok {{current}}/{{total}}",
 		"All conversations": "Semua percakapan",
 		"Load more conversations": "Muat {{n}} lagi",
-		"Load more conversations remaining": "Muat {{n}} lagi · tersisa {{remaining}}",
 		"Export Complete": "Ekspor selesai",
 		"Export Cancelled": "Ekspor dibatalkan",
 		"Export Stopped": "Ekspor dihentikan",
@@ -10842,6 +11157,129 @@
 		"Batch Note": "{{n}} unduhan · masing-masing {{size}} percakapan",
 		"Export Rate Limited Wait": "Dibatasi oleh API · menunggu {{n}} dtk"
 	};
+	var it_default = {
+		title: "ChatGPT Exporter",
+		ExportHelper: "Esporta",
+		Setting: "Impostazioni",
+		Language: "Lingua",
+		"Copy Text": "Copia testo",
+		"Copied!": "Copiato!",
+		Screenshot: "Screenshot",
+		Markdown: "Markdown",
+		HTML: "HTML",
+		JSON: "JSON",
+		Archive: "Archivia",
+		Save: "Salva",
+		Delete: "Elimina",
+		Cancel: "Annulla",
+		"Select All": "Seleziona tutto",
+		"Select...": "Seleziona...",
+		"Select Not Exported": "Seleziona le conversazioni non esportate",
+		"Select Updated": "Seleziona le conversazioni aggiornate",
+		"Select Not Exported or Updated": "Seleziona le conversazioni non esportate o aggiornate",
+		"Save to Folder": "Salva nella cartella",
+		"Save to Folder Description": "Salva i file direttamente in una cartella a tua scelta, sostituendo le copie precedenti, anziché scaricare un archivio ZIP. I nomi dei file includono l'ID della chat, così ogni conversazione mantiene un solo file.",
+		"Export Failed": "Esportazione non riuscita: {{error}}",
+		"Library Load Failed": "{{library}} non è stata caricata, quindi non è possibile eseguire l'esportazione. La tua rete potrebbe bloccare cdn.jsdelivr.net. Se usi un proxy o una VPN, instrada il traffico verso jsdelivr.net tramite tale servizio, quindi reinstalla lo script.",
+		"Screenshot Unavailable for Dot": "Gli screenshot non sono disponibili per le conversazioni con i Dot.",
+		"This Dot conversation has no messages to export.": "Questa conversazione con il Dot non contiene messaggi da esportare.",
+		"Could not load the full Dot conversation history.": "Impossibile caricare l'intera cronologia della conversazione con il Dot.",
+		"Shift Select Hint": "Suggerimento: tieni premuto Maiusc e fai clic per selezionare un intervallo",
+		Export: "Esporta",
+		Error: "Errore",
+		Loading: "Caricamento",
+		Preview: "Anteprima",
+		"File Name": "Nome del file",
+		"Export All": "Esporta tutto",
+		"Exporter Settings": "Impostazioni di esportazione",
+		"Export Dialog Title": "Esporta conversazioni",
+		"Invalid File Format": "Formato file non valido",
+		"Export from official export file": "Esporta da un file di esportazione ufficiale",
+		"Available variables": "Variabili disponibili",
+		"Conversation Timestamp": "Data e ora della conversazione",
+		"Conversation Timestamp Description": "Verranno mostrate nella pagina.",
+		"Enable on HTML": "Abilita per i file HTML",
+		"Enable on Markdown": "Abilita per i file Markdown",
+		"Use 24-hour format": "Usa il formato a 24 ore (ad es. 23:59)",
+		"Export Metadata": "Esporta metadati",
+		"Export Metadata Description": "Aggiungi metadati ai file Markdown e HTML esportati.",
+		"Export Thinking Process": "Esporta il processo di ragionamento",
+		"Export Thinking Process Description": "Includi il processo di pensiero/ragionamento del modello nei file Markdown e HTML esportati.",
+		"Export Sources": "Esporta le fonti",
+		"Export Sources Description": "Includi l'elenco delle fonti mostrato alla fine di ogni risposta nei file Markdown e HTML esportati.",
+		"Prompt Headings": "Intestazioni dei prompt",
+		"Prompt Headings Description": "Nelle esportazioni Markdown, usa le prime parole di ciascun prompt come intestazione, così la struttura del documento elenca i tuoi prompt anziché «Tu» e «ChatGPT».",
+		"Prompt Heading Fallback": "Prompt {{n}}",
+		Images: "Immagini",
+		"Images Description": "Modalità di salvataggio delle immagini nelle esportazioni Markdown e JSON (ZIP). Se omesse, Markdown mostra [image] al loro posto. HTML incorpora sempre le immagini.",
+		"Images Embed": "Incorpora nel file (base64)",
+		"Images Omit": "Ometti le immagini",
+		"Images Files": "Salva come file separati (.zip)",
+		"Export Files": "Salva i file",
+		"Export Files Description": "Salva i file che hai caricato e quelli generati da ChatGPT, ad esempio PDF o DOCX, in una cartella per i file nelle esportazioni Markdown e JSON (ZIP).",
+		Sources: "Fonti",
+		"Canvas Created": "Canvas: {{title}}",
+		"Canvas Updated": "Canvas: {{title}} (modificato)",
+		"Canvas Edit Unavailable": "Non è stato possibile applicare questa modifica al testo precedente, quindi viene mostrato solo il nuovo testo.",
+		"OpenAI Official Format": "Formato ufficiale OpenAI",
+		"Conversation Archive Alert": "Vuoi davvero archiviare tutte le conversazioni selezionate?",
+		"Conversation Archived Message": "Tutte le conversazioni selezionate sono state archiviate. Ricarica la pagina per vedere le modifiche.",
+		"Conversation Delete Alert": "Vuoi davvero eliminare tutte le conversazioni selezionate?",
+		"Conversation Deleted Message": "Tutte le conversazioni selezionate sono state eliminate. Ricarica la pagina per vedere le modifiche.",
+		"Please start a conversation first": "Avvia prima una conversazione.",
+		"Temporary chat could not be captured": "Impossibile leggere questa chat temporanea. Potrebbe essere stata avviata prima del caricamento dello script di esportazione. Puoi comunque esportarla come screenshot PNG.",
+		"Select Project": "Seleziona progetto",
+		"Export All Limit": "Limite per l'esportazione completa",
+		"Export All Limit Description": "Imposta il numero massimo di conversazioni da caricare. Le esportazioni avvengono in gruppi di 100 conversazioni per rispettare i limiti di richieste dell'API.",
+		Search: "Cerca",
+		"No results": "Nessun risultato",
+		"Batch progress": "Lotto {{current}}/{{total}}",
+		"All conversations": "Tutte le conversazioni",
+		"Load more conversations": "Caricane altre {{n}}",
+		"Export Complete": "Esportazione completata",
+		"Export Cancelled": "Esportazione annullata",
+		"Export Stopped": "Esportazione interrotta",
+		"Export Stopped Reason": "L'esportazione si è interrotta dopo questo errore: {{error}}",
+		"Export Report Total": "Conversazioni totali: {{n}}",
+		"Export Report Succeeded": "Esportate correttamente: {{n}}",
+		"Export Report Failed": "Non riuscite: {{n}}",
+		"Export Report All Succeeded": "Tutte le {{n}} conversazioni sono state esportate correttamente.",
+		"Export Report Failed Records": "Elementi con errori:",
+		"Export Report Title Label": "Titolo",
+		"Export Report Id Label": "ID",
+		"Export Report Reason Label": "Motivo",
+		"Export Report File Label": "File",
+		"Export Report Files Skipped": "File non salvati: {{n}}",
+		"Export Report Files Skipped Records": "File non salvati:",
+		"Files Not Saved": "Non è stato possibile salvare alcuni file. L'esportazione mantiene i loro link originali.\n\n{{list}}",
+		"Download Failures JSON": "Scarica l'elenco degli errori (JSON)",
+		"Download Failures TXT": "Scarica l'elenco degli errori (TXT)",
+		"List Rate Limited Wait": "Limite di richieste API raggiunto · attendi {{n}} s e riprova",
+		"List Rate Limited": "Limite di richieste API raggiunto · riprova tra poco",
+		"List Load Failed": "Impossibile caricare le conversazioni",
+		"List Column Title": "Titolo",
+		"List Column Created": "Creazione",
+		"List Column Updated": "Aggiornamento",
+		"Created Time": "Data di creazione: {{time}}",
+		"Updated Time": "Data di aggiornamento: {{time}}",
+		Starred: "Preferite",
+		"Select by Export Status": "Seleziona le conversazioni in base allo stato di esportazione",
+		"Stop Export Hint": "Interrompi l'esportazione. I lotti già scaricati vengono conservati.",
+		"Export In Progress": "Esportazione in corso",
+		"Close During Export Hint": "Fai clic su Annulla per interrompere l'esportazione",
+		Close: "Chiudi",
+		Add: "Aggiungi",
+		Remove: "Rimuovi",
+		"Test API": "Verifica API",
+		"Test API Description": "Verifica se l'API sta limitando le richieste",
+		"Test API Headers": "Intestazioni del limite di richieste: {{headers}}",
+		"Test API Testing": "Verifica in corso…",
+		"Test API Ready": "API pronta",
+		"Test API Rate Limited": "Limite di richieste raggiunto",
+		"Test API Rate Limited Wait": "Limite di richieste raggiunto · attendi {{n}} s",
+		"Batch Note": "{{n}} download · {{size}} conversazioni ciascuno",
+		"Export Rate Limited Wait": "Limite di richieste raggiunto · attesa di {{n}} s"
+	};
 	var jp_default = {
 		title: "ChatGPTエクスポーター",
 		ExportHelper: "エクスポート",
@@ -10865,6 +11303,10 @@
 		"Save to Folder": "フォルダに保存",
 		"Save to Folder Description": "ZIP をダウンロードする代わりに、選んだフォルダへ直接ファイルを書き込み、古いコピーを置き換えます。ファイル名にチャット ID が入るため、会話ごとにファイルは 1 つです。",
 		"Export Failed": "エクスポートに失敗しました: {{error}}",
+		"Library Load Failed": "{{library}} を読み込めなかったため、エクスポートできません。ネットワークが cdn.jsdelivr.net をブロックしている可能性があります。プロキシや VPN を使っている場合は、jsdelivr.net をそれ経由にしてから、スクリプトを再インストールしてください。",
+		"Screenshot Unavailable for Dot": "Dot の会話ではスクリーンショットを使用できません。",
+		"This Dot conversation has no messages to export.": "この Dot の会話にはエクスポートできるメッセージがありません。",
+		"Could not load the full Dot conversation history.": "Dot の会話履歴をすべて読み込めませんでした。",
 		"Shift Select Hint": "ヒント: Shift+クリックで範囲選択",
 		Export: "エクスポート",
 		Error: "エラー",
@@ -10876,14 +11318,12 @@
 		"Export Dialog Title": "会話をエクスポート",
 		"Invalid File Format": "無効なファイル形式",
 		"Export from official export file": "公式エクスポートファイルからエクスポートする",
-		"Export from API": "APIからエクスポートする",
 		"Available variables": "使用可能な変数",
 		"Conversation Timestamp": "会話のタイムスタンプ",
 		"Conversation Timestamp Description": "ページに表示されます。",
 		"Enable on HTML": "HTML ファイルで有効にする",
 		"Enable on Markdown": "Markdown ファイルで有効にする",
 		"Use 24-hour format": "24時間形式を使用する (例: 23:59)",
-		"Export Format": "エクスポートフォーマット",
 		"Export Metadata": "メタデータをエクスポート",
 		"Export Metadata Description": "エクスポートされたMarkdownおよびHTMLファイルにメタデータを追加します。",
 		"Export Thinking Process": "思考プロセスをエクスポート",
@@ -10912,16 +11352,13 @@
 		"Please start a conversation first": "まず会話を開始してください。",
 		"Temporary chat could not be captured": "この一時チャットを読み取れませんでした。エクスポーターが読み込まれる前に開始された可能性があります。PNG スクリーンショットとしてエクスポートすることは可能です。",
 		"Select Project": "プロジェクトを選択",
-		"(no project)": "（プロジェクトなし）",
 		"Export All Limit": "すべてエクスポートの上限",
 		"Export All Limit Description": "「すべてエクスポート」ダイアログで読み込む会話の最大数を設定します。",
-		"Select a source to load conversations": "上からプロジェクトを選択して会話を読み込んでください。",
 		Search: "検索",
 		"No results": "結果なし",
 		"Batch progress": "バッチ {{current}}/{{total}}",
 		"All conversations": "すべての会話",
 		"Load more conversations": "さらに {{n}} 件読み込む",
-		"Load more conversations remaining": "さらに {{n}} 件読み込む · 残り {{remaining}} 件",
 		"Export Complete": "エクスポート完了",
 		"Export Cancelled": "エクスポートをキャンセルしました",
 		"Export Stopped": "エクスポートを中断しました",
@@ -10966,6 +11403,252 @@
 		"Batch Note": "{{n}} 回のダウンロード · 各 {{size}} 件の会話",
 		"Export Rate Limited Wait": "リクエストが多すぎます · {{n}} 秒待機中"
 	};
+	var ko_default = {
+		title: "ChatGPT Exporter",
+		ExportHelper: "내보내기",
+		Setting: "설정",
+		Language: "언어",
+		"Copy Text": "텍스트 복사",
+		"Copied!": "복사 완료!",
+		Screenshot: "스크린샷",
+		Markdown: "Markdown",
+		HTML: "HTML",
+		JSON: "JSON",
+		Archive: "보관",
+		Save: "저장",
+		Delete: "삭제",
+		Cancel: "취소",
+		"Select All": "모두 선택",
+		"Select...": "선택...",
+		"Select Not Exported": "내보내지 않은 대화 선택",
+		"Select Updated": "업데이트된 대화 선택",
+		"Select Not Exported or Updated": "내보내지 않았거나 업데이트된 대화 선택",
+		"Save to Folder": "폴더에 저장",
+		"Save to Folder Description": "ZIP 파일을 다운로드하는 대신 선택한 폴더에 파일을 직접 저장하고 기존 파일을 덮어씁니다. 파일 이름에는 채팅 ID가 포함되므로 대화마다 파일 하나가 유지됩니다.",
+		"Export Failed": "내보내기 실패: {{error}}",
+		"Library Load Failed": "{{library}} 라이브러리를 불러오지 못해 내보낼 수 없습니다. 네트워크에서 cdn.jsdelivr.net을 차단하고 있을 수 있습니다. 프록시 또는 VPN을 사용한다면 jsdelivr.net으로 연결하는 트래픽을 해당 서비스를 통해 보내고 스크립트를 다시 설치하세요.",
+		"Screenshot Unavailable for Dot": "Dot 대화에서는 스크린샷을 사용할 수 없습니다.",
+		"This Dot conversation has no messages to export.": "이 Dot 대화에는 내보낼 메시지가 없습니다.",
+		"Could not load the full Dot conversation history.": "Dot 대화의 전체 기록을 불러오지 못했습니다.",
+		"Shift Select Hint": "팁: Shift 키를 누른 상태에서 클릭하여 범위를 선택하세요.",
+		Export: "내보내기",
+		Error: "오류",
+		Loading: "불러오는 중",
+		Preview: "미리보기",
+		"File Name": "파일 이름",
+		"Export All": "모두 내보내기",
+		"Exporter Settings": "내보내기 설정",
+		"Export Dialog Title": "대화 내보내기",
+		"Invalid File Format": "잘못된 파일 형식",
+		"Export from official export file": "공식 내보내기 파일에서 내보내기",
+		"Available variables": "사용 가능한 변수",
+		"Conversation Timestamp": "대화 날짜 및 시간",
+		"Conversation Timestamp Description": "페이지에 표시됩니다.",
+		"Enable on HTML": "HTML 파일에 표시",
+		"Enable on Markdown": "Markdown 파일에 표시",
+		"Use 24-hour format": "24시간제 사용(예: 23:59)",
+		"Export Metadata": "메타데이터 내보내기",
+		"Export Metadata Description": "내보낸 Markdown 및 HTML 파일에 메타데이터를 추가합니다.",
+		"Export Thinking Process": "추론 과정 내보내기",
+		"Export Thinking Process Description": "내보낸 Markdown 및 HTML 파일에 모델의 사고 및 추론 과정을 포함합니다.",
+		"Export Sources": "출처 내보내기",
+		"Export Sources Description": "각 답변 끝에 표시되는 출처 목록을 내보낸 Markdown 및 HTML 파일에 포함합니다.",
+		"Prompt Headings": "프롬프트 제목",
+		"Prompt Headings Description": "Markdown으로 내보낼 때 각 프롬프트의 첫 몇 단어를 제목으로 사용하여 문서 개요에 '나'와 'ChatGPT' 대신 프롬프트가 표시되도록 합니다.",
+		"Prompt Heading Fallback": "프롬프트 {{n}}",
+		Images: "이미지",
+		"Images Description": "Markdown 및 JSON(ZIP)으로 내보낼 때 이미지를 저장하는 방식입니다. 이미지를 제외하면 Markdown에 대신 [image]가 표시됩니다. HTML에는 이미지가 항상 포함됩니다.",
+		"Images Embed": "파일에 삽입(base64)",
+		"Images Omit": "이미지 제외",
+		"Images Files": "별도 파일로 저장(.zip)",
+		"Export Files": "파일 저장",
+		"Export Files Description": "업로드한 파일과 ChatGPT에서 생성한 PDF, DOCX 등의 파일을 Markdown 및 JSON(ZIP) 내보내기의 파일 폴더에 저장합니다.",
+		Sources: "출처",
+		"Canvas Created": "Canvas: {{title}}",
+		"Canvas Updated": "Canvas: {{title}}(편집됨)",
+		"Canvas Edit Unavailable": "이 편집 내용을 이전 텍스트에 적용할 수 없어 새 텍스트만 표시됩니다.",
+		"OpenAI Official Format": "OpenAI 공식 형식",
+		"Conversation Archive Alert": "선택한 모든 대화를 보관하시겠습니까?",
+		"Conversation Archived Message": "선택한 모든 대화를 보관했습니다. 변경 사항을 확인하려면 페이지를 새로고침하세요.",
+		"Conversation Delete Alert": "선택한 모든 대화를 삭제하시겠습니까?",
+		"Conversation Deleted Message": "선택한 모든 대화를 삭제했습니다. 변경 사항을 확인하려면 페이지를 새로고침하세요.",
+		"Please start a conversation first": "먼저 대화를 시작하세요.",
+		"Temporary chat could not be captured": "이 임시 채팅을 읽을 수 없습니다. 내보내기 스크립트가 로드되기 전에 시작된 채팅일 수 있습니다. PNG 스크린샷으로는 여전히 내보낼 수 있습니다.",
+		"Select Project": "프로젝트 선택",
+		"Export All Limit": "전체 내보내기 한도",
+		"Export All Limit Description": "불러올 최대 대화 수를 설정합니다. API 요청 한도를 준수하기 위해 대화를 100개씩 나누어 내보냅니다.",
+		Search: "검색",
+		"No results": "결과 없음",
+		"Batch progress": "일괄 작업 {{current}}/{{total}}",
+		"All conversations": "모든 대화",
+		"Load more conversations": "{{n}}개 더 불러오기",
+		"Export Complete": "내보내기 완료",
+		"Export Cancelled": "내보내기 취소됨",
+		"Export Stopped": "내보내기 중단됨",
+		"Export Stopped Reason": "다음 오류로 내보내기가 중단되었습니다: {{error}}",
+		"Export Report Total": "전체 대화 수: {{n}}",
+		"Export Report Succeeded": "내보내기 성공: {{n}}",
+		"Export Report Failed": "실패: {{n}}",
+		"Export Report All Succeeded": "대화 {{n}}개를 모두 성공적으로 내보냈습니다.",
+		"Export Report Failed Records": "실패 항목:",
+		"Export Report Title Label": "제목",
+		"Export Report Id Label": "ID",
+		"Export Report Reason Label": "이유",
+		"Export Report File Label": "파일",
+		"Export Report Files Skipped": "저장하지 못한 파일: {{n}}개",
+		"Export Report Files Skipped Records": "저장하지 못한 파일:",
+		"Files Not Saved": "일부 파일을 저장하지 못했습니다. 내보낸 데이터에는 원래 링크가 유지됩니다.\n\n{{list}}",
+		"Download Failures JSON": "실패 목록 다운로드(JSON)",
+		"Download Failures TXT": "실패 목록 다운로드(TXT)",
+		"List Rate Limited Wait": "API 요청 한도에 도달함 · {{n}}초 후 다시 시도하세요.",
+		"List Rate Limited": "API 요청 한도에 도달함 · 잠시 후 다시 시도하세요.",
+		"List Load Failed": "대화를 불러오지 못했습니다.",
+		"List Column Title": "제목",
+		"List Column Created": "생성일",
+		"List Column Updated": "수정일",
+		"Created Time": "생성: {{time}}",
+		"Updated Time": "수정: {{time}}",
+		Starred: "즐겨찾기",
+		"Select by Export Status": "내보내기 상태별로 대화 선택",
+		"Stop Export Hint": "내보내기를 중단합니다. 이미 다운로드한 파일은 유지됩니다.",
+		"Export In Progress": "내보내는 중",
+		"Close During Export Hint": "내보내기를 중단하려면 취소를 클릭하세요.",
+		Close: "닫기",
+		Add: "추가",
+		Remove: "제거",
+		"Test API": "API 테스트",
+		"Test API Description": "API에서 현재 요청을 제한하는지 확인합니다.",
+		"Test API Headers": "요청 한도 헤더: {{headers}}",
+		"Test API Testing": "테스트 중…",
+		"Test API Ready": "API 사용 가능",
+		"Test API Rate Limited": "요청 한도 도달",
+		"Test API Rate Limited Wait": "요청 한도 도달 · {{n}}초 기다리세요.",
+		"Batch Note": "다운로드 {{n}}회 · 회당 대화 {{size}}개",
+		"Export Rate Limited Wait": "요청 한도 도달 · {{n}}초 대기 중"
+	};
+	var pt_BR_default = {
+		title: "ChatGPT Exporter",
+		ExportHelper: "Exportar",
+		Setting: "Configurações",
+		Language: "Idioma",
+		"Copy Text": "Copiar texto",
+		"Copied!": "Copiado!",
+		Screenshot: "Captura de tela",
+		Markdown: "Markdown",
+		HTML: "HTML",
+		JSON: "JSON",
+		Archive: "Arquivar",
+		Save: "Salvar",
+		Delete: "Excluir",
+		Cancel: "Cancelar",
+		"Select All": "Selecionar tudo",
+		"Select...": "Selecionar...",
+		"Select Not Exported": "Selecionar não exportadas",
+		"Select Updated": "Selecionar atualizadas",
+		"Select Not Exported or Updated": "Selecionar não exportadas ou atualizadas",
+		"Save to Folder": "Salvar em pasta",
+		"Save to Folder Description": "Salve os arquivos diretamente em uma pasta de sua escolha, substituindo as cópias antigas, em vez de baixar um ZIP. Os nomes dos arquivos incluem o ID da conversa, para manter um arquivo por conversa.",
+		"Export Failed": "Falha na exportação: {{error}}",
+		"Library Load Failed": "{{library}} não foi carregada, portanto não é possível realizar esta exportação. Sua rede pode estar bloqueando cdn.jsdelivr.net. Se você usa um proxy ou VPN, encaminhe o tráfego para jsdelivr.net por esse serviço e reinstale o script.",
+		"Screenshot Unavailable for Dot": "A captura de tela não está disponível para conversas com Dots.",
+		"This Dot conversation has no messages to export.": "Esta conversa com o Dot não tem mensagens para exportar.",
+		"Could not load the full Dot conversation history.": "Não foi possível carregar todo o histórico da conversa com o Dot.",
+		"Shift Select Hint": "Dica: mantenha Shift pressionado e clique para selecionar um intervalo",
+		Export: "Exportar",
+		Error: "Erro",
+		Loading: "Carregando",
+		Preview: "Prévia",
+		"File Name": "Nome do arquivo",
+		"Export All": "Exportar tudo",
+		"Exporter Settings": "Configurações de exportação",
+		"Export Dialog Title": "Exportar conversas",
+		"Invalid File Format": "Formato de arquivo inválido",
+		"Export from official export file": "Exportar do arquivo de exportação oficial",
+		"Available variables": "Variáveis disponíveis",
+		"Conversation Timestamp": "Data e hora da conversa",
+		"Conversation Timestamp Description": "Serão exibidas na página.",
+		"Enable on HTML": "Ativar em arquivos HTML",
+		"Enable on Markdown": "Ativar em arquivos Markdown",
+		"Use 24-hour format": "Usar formato de 24 horas (ex.: 23:59)",
+		"Export Metadata": "Exportar metadados",
+		"Export Metadata Description": "Adicionar metadados aos arquivos Markdown e HTML exportados.",
+		"Export Thinking Process": "Exportar processo de raciocínio",
+		"Export Thinking Process Description": "Incluir o processo de pensamento/raciocínio do modelo nos arquivos Markdown e HTML exportados.",
+		"Export Sources": "Exportar fontes",
+		"Export Sources Description": "Incluir a lista de fontes exibida ao final de cada resposta nos arquivos Markdown e HTML exportados.",
+		"Prompt Headings": "Títulos dos prompts",
+		"Prompt Headings Description": "Nas exportações Markdown, usar as primeiras palavras de cada prompt como título, para que a estrutura do documento liste seus prompts em vez de Você e ChatGPT.",
+		"Prompt Heading Fallback": "Prompt {{n}}",
+		Images: "Imagens",
+		"Images Description": "Define como as imagens são salvas nas exportações Markdown e JSON (ZIP). Quando omitidas, o Markdown exibe [image] no lugar delas. O HTML sempre incorpora as imagens.",
+		"Images Embed": "Incorporar no arquivo (base64)",
+		"Images Omit": "Omitir imagens",
+		"Images Files": "Salvar como arquivos separados (.zip)",
+		"Export Files": "Salvar arquivos",
+		"Export Files Description": "Salvar os arquivos enviados por você e os gerados pelo ChatGPT, como PDF ou DOCX, em uma pasta de arquivos nas exportações Markdown e JSON (ZIP).",
+		Sources: "Fontes",
+		"Canvas Created": "Canvas: {{title}}",
+		"Canvas Updated": "Canvas: {{title}} (editado)",
+		"Canvas Edit Unavailable": "Não foi possível aplicar esta edição ao texto anterior, por isso apenas o novo texto é exibido.",
+		"OpenAI Official Format": "Formato oficial da OpenAI",
+		"Conversation Archive Alert": "Tem certeza de que deseja arquivar todas as conversas selecionadas?",
+		"Conversation Archived Message": "Todas as conversas selecionadas foram arquivadas. Atualize a página para ver as alterações.",
+		"Conversation Delete Alert": "Tem certeza de que deseja excluir todas as conversas selecionadas?",
+		"Conversation Deleted Message": "Todas as conversas selecionadas foram excluídas. Atualize a página para ver as alterações.",
+		"Please start a conversation first": "Inicie uma conversa primeiro.",
+		"Temporary chat could not be captured": "Não foi possível ler esta conversa temporária. Ela pode ter começado antes de o script de exportação ser carregado. Você ainda pode exportá-la como uma captura de tela PNG.",
+		"Select Project": "Selecionar projeto",
+		"Export All Limit": "Limite de exportação total",
+		"Export All Limit Description": "Defina o número máximo de conversas a carregar. As exportações são feitas em lotes de 100 conversas para respeitar os limites de requisições da API.",
+		Search: "Pesquisar",
+		"No results": "Nenhum resultado",
+		"Batch progress": "Lote {{current}}/{{total}}",
+		"All conversations": "Todas as conversas",
+		"Load more conversations": "Carregar mais {{n}}",
+		"Export Complete": "Exportação concluída",
+		"Export Cancelled": "Exportação cancelada",
+		"Export Stopped": "Exportação interrompida",
+		"Export Stopped Reason": "A exportação foi interrompida após este erro: {{error}}",
+		"Export Report Total": "Total de conversas: {{n}}",
+		"Export Report Succeeded": "Exportadas com sucesso: {{n}}",
+		"Export Report Failed": "Falhas: {{n}}",
+		"Export Report All Succeeded": "Todas as {{n}} conversas foram exportadas com sucesso.",
+		"Export Report Failed Records": "Registros com falha:",
+		"Export Report Title Label": "Título",
+		"Export Report Id Label": "ID",
+		"Export Report Reason Label": "Motivo",
+		"Export Report File Label": "Arquivo",
+		"Export Report Files Skipped": "Arquivos não salvos: {{n}}",
+		"Export Report Files Skipped Records": "Arquivos não salvos:",
+		"Files Not Saved": "Não foi possível salvar alguns arquivos. A exportação mantém os links originais.\n\n{{list}}",
+		"Download Failures JSON": "Baixar lista de falhas (JSON)",
+		"Download Failures TXT": "Baixar lista de falhas (TXT)",
+		"List Rate Limited Wait": "Limite de requisições da API atingido · aguarde {{n}} s e tente novamente",
+		"List Rate Limited": "Limite de requisições da API atingido · tente novamente em instantes",
+		"List Load Failed": "Falha ao carregar conversas",
+		"List Column Title": "Título",
+		"List Column Created": "Criação",
+		"List Column Updated": "Atualização",
+		"Created Time": "Criada em: {{time}}",
+		"Updated Time": "Atualizada em: {{time}}",
+		Starred: "Favoritas",
+		"Select by Export Status": "Selecionar conversas pelo status da exportação",
+		"Stop Export Hint": "Interrompa a exportação. Os lotes já baixados serão mantidos.",
+		"Export In Progress": "Exportação em andamento",
+		"Close During Export Hint": "Clique em Cancelar para interromper a exportação",
+		Close: "Fechar",
+		Add: "Adicionar",
+		Remove: "Remover",
+		"Test API": "Testar API",
+		"Test API Description": "Verificar se a API está limitando as requisições no momento",
+		"Test API Headers": "Cabeçalhos de limite de requisições: {{headers}}",
+		"Test API Testing": "Testando…",
+		"Test API Ready": "API disponível",
+		"Test API Rate Limited": "Limite de requisições atingido",
+		"Test API Rate Limited Wait": "Limite de requisições atingido · aguarde {{n}} s",
+		"Batch Note": "{{n}} downloads · {{size}} conversas por download",
+		"Export Rate Limited Wait": "Limite de requisições atingido · aguardando {{n}} s"
+	};
 	var ru_default = {
 		title: "ChatGPT Exporter",
 		ExportHelper: "Export",
@@ -10989,6 +11672,10 @@
 		"Save to Folder": "Сохранить в папку",
 		"Save to Folder Description": "Записывает файлы прямо в выбранную папку, заменяя старые копии, вместо загрузки ZIP. В имена файлов входит id чата, поэтому у каждого разговора остаётся один файл.",
 		"Export Failed": "Не удалось экспортировать: {{error}}",
+		"Library Load Failed": "Не удалось загрузить {{library}}, поэтому экспорт невозможен. Возможно, ваша сеть блокирует cdn.jsdelivr.net. Если вы используете прокси или VPN, пустите jsdelivr.net через него и переустановите скрипт.",
+		"Screenshot Unavailable for Dot": "Скриншот недоступен для разговоров с Dot.",
+		"This Dot conversation has no messages to export.": "В этом разговоре с Dot нет сообщений для экспорта.",
+		"Could not load the full Dot conversation history.": "Не удалось загрузить всю историю разговора с Dot.",
 		"Shift Select Hint": "Совет: Shift+клик выбирает диапазон",
 		Export: "Экспорт",
 		Error: "Ошибка",
@@ -11000,14 +11687,12 @@
 		"Export Dialog Title": "Экспортировать беседы",
 		"Invalid File Format": "Неверный формат файла",
 		"Export from official export file": "Экспорт из официального файла",
-		"Export from API": "Экспорт из API",
 		"Available variables": "Доступные переменные",
 		"Conversation Timestamp": "Временная метка разговора",
 		"Conversation Timestamp Description": "Будет отображаться на странице.",
 		"Enable on HTML": "Включить для HTML-файлов",
 		"Enable on Markdown": "Включить для файлов Markdown",
 		"Use 24-hour format": "Использовать 24-часовой формат (например, 23:59)",
-		"Export Format": "Формат экспорта",
 		"Export Metadata": "Экспорт метаданных",
 		"Export Metadata Description": "Добавляйте метаданные в экспортированные файлы Markdown и HTML.",
 		"Export Thinking Process": "Экспорт процесса мышления",
@@ -11036,16 +11721,13 @@
 		"Please start a conversation first": "Пожалуйста, начните разговор первым.",
 		"Temporary chat could not be captured": "Не удалось прочитать этот временный чат. Возможно, он был начат до загрузки экспортёра. Вы всё ещё можете экспортировать его как PNG-скриншот.",
 		"Select Project": "Выберите проект",
-		"(no project)": "(нет проекта)",
 		"Export All Limit": "Лимит экспорта всех",
 		"Export All Limit Description": "Установите максимальное количество бесед для загрузки в диалоге 'Экспортировать все'.",
-		"Select a source to load conversations": "Выберите проект выше, чтобы загрузить беседы.",
 		Search: "Поиск",
 		"No results": "Нет результатов",
 		"Batch progress": "Партия {{current}}/{{total}}",
 		"All conversations": "Все разговоры",
 		"Load more conversations": "Загрузить ещё {{n}}",
-		"Load more conversations remaining": "Загрузить ещё {{n}} · осталось {{remaining}}",
 		"Export Complete": "Экспорт завершён",
 		"Export Cancelled": "Экспорт отменён",
 		"Export Stopped": "Экспорт остановлен",
@@ -11113,6 +11795,10 @@
 		"Save to Folder": "Klasöre kaydet",
 		"Save to Folder Description": "ZIP indirmek yerine dosyaları seçtiğiniz klasöre doğrudan yazar ve eski kopyaların yerine koyar. Dosya adları sohbet kimliğini içerir, böylece her konuşmanın tek bir dosyası olur.",
 		"Export Failed": "Dışa aktarma başarısız oldu: {{error}}",
+		"Library Load Failed": "{{library}} yüklenemediği için dışa aktarma yapılamıyor. Ağınız cdn.jsdelivr.net adresini engelliyor olabilir. Proxy veya VPN kullanıyorsanız jsdelivr.net trafiğini onun üzerinden geçirin, ardından betiği yeniden yükleyin.",
+		"Screenshot Unavailable for Dot": "Ekran görüntüsü Dot konuşmalarında kullanılamaz.",
+		"This Dot conversation has no messages to export.": "Bu Dot konuşmasında dışa aktarılacak mesaj yok.",
+		"Could not load the full Dot conversation history.": "Dot konuşma geçmişinin tamamı yüklenemedi.",
 		"Shift Select Hint": "İpucu: Aralık seçmek için Shift+tık",
 		Export: "Dışa Aktar",
 		Error: "Hata",
@@ -11124,14 +11810,12 @@
 		"Export Dialog Title": "Konuşmaları Dışa Aktar",
 		"Invalid File Format": "Dosya Biçimi Geçersiz",
 		"Export from official export file": "Resmi dışa aktarma dosyasından dışa aktar",
-		"Export from API": "API'den dışa aktar",
 		"Available variables": "Kullanılabilir değişkenler",
 		"Conversation Timestamp": "Konuşma zaman bilgisi",
 		"Conversation Timestamp Description": "Sayfada gösterilir.",
 		"Enable on HTML": "HTML dosyalarında etkinleştir",
 		"Enable on Markdown": "Markdown dosyalarında etkinleştir",
 		"Use 24-hour format": "24 saat biçimini kullan (örn. 23:59)",
-		"Export Format": "Dışa Aktarma Formatı",
 		"Export Metadata": "Üst veriyi dışa aktar",
 		"Export Metadata Description": "Dışa aktarılan Markdown ve HTML dosyalarına üst veri ekle",
 		"Export Thinking Process": "Düşünme Sürecini Dışa Aktar",
@@ -11160,16 +11844,13 @@
 		"Please start a conversation first": "Lütfen önce bir konuşma başlatın.",
 		"Temporary chat could not be captured": "Bu geçici sohbet okunamadı. Dışa aktarıcı yüklenmeden önce başlamış olabilir. Yine de PNG ekran görüntüsü olarak dışa aktarabilirsiniz.",
 		"Select Project": "Proje Seç",
-		"(no project)": "(proje yok)",
 		"Export All Limit": "Tümünü Dışa Aktarma Limiti",
 		"Export All Limit Description": "'Tümünü Dışa Aktar' iletişim kutusunda yüklenecek maksimum konuşma sayısını ayarlayın.",
-		"Select a source to load conversations": "Konuşmaları yüklemek için yukarıdan bir proje seçin.",
 		Search: "Ara",
 		"No results": "Sonuç yok",
 		"Batch progress": "Grup {{current}}/{{total}}",
 		"All conversations": "Tüm konuşmalar",
 		"Load more conversations": "{{n}} tane daha yükle",
-		"Load more conversations remaining": "{{n}} tane daha yükle · {{remaining}} kaldı",
 		"Export Complete": "Dışa aktarma tamamlandı",
 		"Export Cancelled": "Dışa aktarma iptal edildi",
 		"Export Stopped": "Dışa aktarma durduruldu",
@@ -11237,6 +11918,10 @@
 		"Save to Folder": "保存到文件夹",
 		"Save to Folder Description": "不下载 ZIP，直接把文件写入你选择的文件夹，并替换旧的副本。文件名会包含对话 ID，每个对话只保留一个文件。",
 		"Export Failed": "导出失败：{{error}}",
+		"Library Load Failed": "{{library}} 没有加载，所以无法导出。你的网络可能连不上 cdn.jsdelivr.net。如果你在用代理、梯子或加速器，请在分流规则里让 jsdelivr.net 走代理，或者临时切到全局模式，然后重新安装脚本。",
+		"Screenshot Unavailable for Dot": "Dot 对话不支持截图。",
+		"This Dot conversation has no messages to export.": "这个 Dot 对话没有可导出的消息。",
+		"Could not load the full Dot conversation history.": "无法加载完整的 Dot 对话记录。",
 		"Shift Select Hint": "提示：Shift+点击可选择范围",
 		Export: "导出",
 		Error: "错误",
@@ -11248,14 +11933,12 @@
 		"Export Dialog Title": "导出对话",
 		"Invalid File Format": "无效的文件格式",
 		"Export from official export file": "从官方导出文件导出",
-		"Export from API": "从 API 导出",
 		"Available variables": "可用变量",
 		"Conversation Timestamp": "对话时间戳",
 		"Conversation Timestamp Description": "会显示在页面上。",
 		"Enable on HTML": "在 HTML 文件上启用",
 		"Enable on Markdown": "在 Markdown 文件上启用",
 		"Use 24-hour format": "使用24小时制 (例如 23:59)",
-		"Export Format": "导出格式",
 		"Export Metadata": "导出元数据",
 		"Export Metadata Description": "会添加至 Markdown 以及 HTML 导出。",
 		"Export Thinking Process": "导出思考过程",
@@ -11284,16 +11967,13 @@
 		"Please start a conversation first": "请先开始对话。",
 		"Temporary chat could not be captured": "无法读取此临时聊天，它可能在导出工具加载前就已开始。你仍可以将其导出为 PNG 截图。",
 		"Select Project": "选择项目",
-		"(no project)": "（无项目）",
 		"Export All Limit": "批量导出上限",
 		"Export All Limit Description": "设置“批量导出”对话框中加载的最大对话数量。",
-		"Select a source to load conversations": "请在上方选择一个项目以加载对话。",
 		Search: "搜索",
 		"No results": "无结果",
 		"Batch progress": "第 {{current}}/{{total}} 批",
 		"All conversations": "全部对话",
 		"Load more conversations": "再加载 {{n}} 条",
-		"Load more conversations remaining": "再加载 {{n}} 条 · 剩余 {{remaining}} 条",
 		"Export Complete": "导出完成",
 		"Export Cancelled": "已取消导出",
 		"Export Stopped": "导出已中止",
@@ -11361,6 +12041,10 @@
 		"Save to Folder": "儲存到資料夾",
 		"Save to Folder Description": "不下載 ZIP，直接把檔案寫入你選擇的資料夾，並取代舊的副本。檔名會包含對話 ID，每個對話只保留一個檔案。",
 		"Export Failed": "匯出失敗：{{error}}",
+		"Library Load Failed": "{{library}} 沒有載入，所以無法匯出。你的網路可能連不上 cdn.jsdelivr.net。如果你使用代理或 VPN，請讓 jsdelivr.net 經過它連線，再重新安裝腳本。",
+		"Screenshot Unavailable for Dot": "Dot 對話不支援截圖。",
+		"This Dot conversation has no messages to export.": "這個 Dot 對話沒有可匯出的訊息。",
+		"Could not load the full Dot conversation history.": "無法載入完整的 Dot 對話紀錄。",
 		"Shift Select Hint": "提示：Shift+點擊可選取範圍",
 		Export: "匯出",
 		Error: "錯誤",
@@ -11372,14 +12056,12 @@
 		"Export Dialog Title": "匯出對話",
 		"Invalid File Format": "無效的檔案格式",
 		"Export from official export file": "從官方匯出檔案匯出",
-		"Export from API": "從 API 匯出",
 		"Available variables": "可用變數",
 		"Conversation Timestamp": "對話時間戳",
 		"Conversation Timestamp Description": "會顯示在頁面上。",
 		"Enable on HTML": "在 HTML 檔案上啟用",
 		"Enable on Markdown": "在 Markdown 檔案上啟用",
 		"Use 24-hour format": "使用24小時制 (例如 23:59)",
-		"Export Format": "匯出格式",
 		"Export Metadata": "匯出元資料",
 		"Export Metadata Description": "會添加至 Markdown 以及 HTML 匯出。",
 		"Export Thinking Process": "匯出思考過程",
@@ -11408,16 +12090,13 @@
 		"Please start a conversation first": "請先開始對話。",
 		"Temporary chat could not be captured": "無法讀取此暫存對話，它可能在匯出工具載入前就已開始。你仍可以將其匯出為 PNG 截圖。",
 		"Select Project": "選擇專案",
-		"(no project)": "（無專案）",
 		"Export All Limit": "批量匯出上限",
 		"Export All Limit Description": "設定「批量匯出」對話方塊中載入的最大對話數量。",
-		"Select a source to load conversations": "請在上方選擇一個專案以載入對話。",
 		Search: "搜尋",
 		"No results": "無結果",
 		"Batch progress": "第 {{current}}/{{total}} 批",
 		"All conversations": "全部對話",
 		"Load more conversations": "再載入 {{n}} 筆",
-		"Load more conversations remaining": "再載入 {{n}} 筆 · 剩餘 {{remaining}} 筆",
 		"Export Complete": "匯出完成",
 		"Export Cancelled": "已取消匯出",
 		"Export Stopped": "匯出已中止",
@@ -11554,6 +12233,11 @@
 		dir: "rtl",
 		resource: ar_default
 	};
+	var DE = {
+		name: "Deutsch",
+		code: "de",
+		resource: de_default
+	};
 	var ES = {
 		name: "Español",
 		code: "es",
@@ -11569,10 +12253,25 @@
 		code: "id-ID",
 		resource: id_default
 	};
+	var IT = {
+		name: "Italiano",
+		code: "it",
+		resource: it_default
+	};
 	var JA_JP = {
 		name: "日本語",
 		code: "ja-JP",
 		resource: jp_default
+	};
+	var KO = {
+		name: "한국어",
+		code: "ko",
+		resource: ko_default
+	};
+	var PT_BR = {
+		name: "Português (Brasil)",
+		code: "pt-BR",
+		resource: pt_BR_default
 	};
 	var RU = {
 		name: "Русский",
@@ -11597,10 +12296,14 @@
 	var LOCALES = [
 		EN_US,
 		AR,
+		DE,
 		ES,
 		FR,
 		ID_ID,
+		IT,
 		JA_JP,
+		KO,
+		PT_BR,
 		RU,
 		TR_TR,
 		ZH_Hans,
@@ -11612,6 +12315,8 @@
 		"ar": AR.code,
 		"ar-SA": AR.code,
 		"ar-EG": AR.code,
+		"de": DE.code,
+		"de-DE": DE.code,
 		"es": ES.code,
 		"es-ES": ES.code,
 		"es-AR": ES.code,
@@ -11623,8 +12328,15 @@
 		"fr-FR": FR.code,
 		"id": ID_ID.code,
 		"id-ID": ID_ID.code,
+		"it": IT.code,
+		"it-IT": IT.code,
 		"ja": JA_JP.code,
 		"ja-JP": JA_JP.code,
+		"ko": KO.code,
+		"ko-KR": KO.code,
+		"pt": PT_BR.code,
+		"pt-BR": PT_BR.code,
+		"pt-PT": PT_BR.code,
 		"ru": RU.code,
 		"ru-RU": RU.code,
 		"tr": TR_TR.code,
@@ -12169,7 +12881,7 @@
 			const message = node.message;
 			if (!message?.content) continue;
 			for (const attachment of getFileAttachments(message)) add(attachment.id, {
-				download: () => fetchAttachmentFile(attachment.id),
+				download: () => fetchAttachmentFile(attachment.id, conversation.dot_room_id),
 				fallbackName: attachment.name,
 				fallbackId: attachment.id,
 				replace: (path) => {
@@ -12268,6 +12980,20 @@
 		const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
 		const digest = await crypto.subtle.digest("SHA-256", bytes);
 		return Array.from(new Uint8Array(digest).slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+	}
+	var LibraryLoadError = class extends Error {
+		constructor(library) {
+			super(i18n.t("Library Load Failed", { library }));
+			this.name = "LibraryLoadError";
+		}
+	};
+	function createZip() {
+		if (typeof jszip.default !== "function") throw new LibraryLoadError("JSZip");
+		return new jszip.default();
+	}
+	function getSnapdom() {
+		if (typeof _zumer_snapdom.snapdom !== "function") throw new LibraryLoadError("SnapDOM");
+		return _zumer_snapdom.snapdom;
 	}
 	function createFolderExportSession() {
 		return {
@@ -12378,7 +13104,7 @@
 		const writtenIds = session ? session.writtenConversationIds : new Set();
 		const writtenAssets = session ? session.writtenAssets : new Set();
 		const writtenFiles = session ? session.writtenFiles : new Set();
-		const zip = isFolder ? null : new jszip.default();
+		const zip = isFolder ? null : createZip();
 		const zipAssets = new Map();
 		const zipFiles = new Map();
 		const { onProgress } = target;
@@ -12462,7 +13188,7 @@
 	}
 	function transformAuthor(author) {
 		switch (author.role) {
-			case "assistant":
+			case "assistant": return author.name || "ChatGPT";
 			case "tool": return "ChatGPT";
 			case "user": return "You";
 			default: return author.role;
@@ -12485,90 +13211,8 @@
     </div>
 </details>`;
 	}
-	var LICENSE_raw_default = "MIT License\n\nCopyright (c) 2026 letheli710\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n";
-	var dil_render_js_default = "(function dilRenderModule(root) {\n  'use strict';\n  // Static rendering of Intelligent UI (model_dil_v2.code) at its default state.\n  // The compiled code is only executed inside the extension sandbox page;\n  // this module builds the stub runtime and turns the element tree into Markdown.\n  // The words: from i18n.js in the extension and its sandbox; in an exported page (where this\n  // file runs again) from the page, which carries them in the language of the export (pageText).\n  let pageWords = null;\n  function t(key, ...args) {\n    if (root.ChatExportI18n) return root.ChatExportI18n.t(key, ...args);\n    const entry = pageWords?.words?.[key];\n    if (entry == null) return key;\n    let text = entry;\n    if (typeof entry === 'object') {let form = 'other';try {form = new Intl.PluralRules(pageWords.tag).select(args.find(a => typeof a === 'number') ?? 0);} catch {}text = entry[form] ?? entry.other;}\n    return String(text).replace(/\\{(\\d+)\\}/g, (x, i) => args[i] === undefined ? x : String(args[i]));\n  }\n  const fonts = () => root.ChatExportI18n?.cjkFonts() || pageWords?.fonts || '\"PingFang SC\",\"Microsoft YaHei\"';\n  // Everything an exported page needs to draw its cards in the language of the export.\n  const pageText = () => {const I18n = root.ChatExportI18n;return I18n ? {tag:I18n.tag, fonts:I18n.cjkFonts(), words:I18n.subset('dil.')} : pageWords;};\n  const noop = () => {};\n  const inert = () => new Proxy(noop, {get:(_, key) => key === Symbol.toPrimitive ? () => '' : inert(), apply:() => undefined});\n  const plain = value => {\n    if (value == null || ['string','number','boolean'].includes(typeof value)) return value;\n    if (typeof value === 'function' || typeof value === 'symbol') return undefined;\n    try {return JSON.parse(JSON.stringify(value));} catch {return undefined;}\n  };\n  // execute(code, scope) runs the compiled program with the given globals.\n  // overrides: state key -> value to start from instead of the default.\n  // states: when given, receives each state's key and default value.\n  // live (HTML export only): {get(key, default), set(key, next), handlers:[], refs:[]}. States\n  // then read and write that store, and event props (onChange, onClick) are kept as numbers\n  // (props.__on) into live.handlers, so the tree stays plain data. Without it nothing changes.\n  function evaluate(dil, execute, {overrides = {}, states = null, live = null} = {}) {\n    if (typeof dil?.code !== 'string' || !dil.code) throw Error(t('dil.noCode'));\n    let stateIndex = 0, refIndex = 0;\n    const Fragment = 'Fragment';\n    const jsx = (type, props, ...children) => {\n      const all = {...(props || {})};\n      if (typeof type === 'function') return type({...all, children});\n      const out = {type:String(type), props:{}, children:children.flat(Infinity)};\n      for (const [key, value] of Object.entries(all)) {\n        if (live && typeof value === 'function' && /^on[A-Z]/.test(key)) {(out.props.__on ||= {})[key] = live.handlers.push(value) - 1;continue;}\n        // A state's own setter passed as onChange: the control is bound to that state (stateVariants).\n        if (!live && typeof value === 'function' && value.__stateKey && /^on[A-Z]/.test(key)) {out.props.__bind = value.__stateKey;continue;}\n        // A function a card binds to an AppBlock is kept as a handler number too (the app calls it).\n        if (live && key === 'bind' && value && typeof value === 'object' && !Array.isArray(value)) {\n          const bind = {};\n          for (const [name, entry] of Object.entries(value)) bind[name] = entry?.__appBlockBindEntry === 'callback' && typeof entry.value === 'function' ? {__appBlockBindEntry:'callback', handler:live.handlers.push(entry.value) - 1} : plain(entry);\n          out.props.bind = bind;continue;\n        }\n        const v = plain(value);if (v !== undefined) out.props[key] = v;\n      }\n      return out;\n    };\n    let tree = null;\n    const known = {\n      render:value => { tree = value; },\n      // The compiler gives each state a stable key: DIL.useState(false, {key:\"expanded\"}).\n      useState:(initial, options) => {\n        const key = typeof options?.key === 'string' ? options.key : `#${stateIndex}`, value = typeof initial === 'function' ? initial() : initial;stateIndex++;\n        states?.push({key, value});\n        if (live) return [live.get(key, value), next => live.set(key, next)];\n        // The setter does nothing here; it carries its key so a control it is passed to can be traced back.\n        return [Object.prototype.hasOwnProperty.call(overrides, key) ? overrides[key] : value, Object.assign(() => {}, {__stateKey:key})];\n      },\n      useConstants:() => dil.constants || {},\n      useAppData:select => typeof select === 'function' ? select(dil.appData || {}) : dil.appData || {},\n      useMemo:fn => fn(), useCallback:fn => fn, useRef:value => live ? (live.refs[refIndex++] ||= {current:value}) : {current:value}, useEffect:noop, useLayoutEffect:noop\n    };\n    // Hooks this stub does not know yet still run instead of throwing.\n    const DIL = new Proxy(known, {get:(target, key) => key in target ? target[key] : inert()});\n    // Server-resolved components (links, citations) carry their result in\n    // appData.opGenui.componentResults, keyed by __resolutionId.\n    const resolved = id => dil.appData?.opGenui?.componentResults?.[id]?.state || {};\n    const components = {\n      // Link text: what the model wrote between the tags, else its title, else the resolved page title.\n      Link:props => {const s = resolved(props.__resolutionId), url = s.url || props.url, kids = [].concat(props.children ?? []).filter(c => c != null && c !== false && c !== ''), label = kids.length ? kids : [String(props.title || s.title || url || '')];return typeof url === 'string' && url ? {type:'link', props:{url}, children:label} : {type:'Fragment', props:{}, children:label};},\n      Cite:props => ({type:'cite', props:{items:(Array.isArray(resolved(props.__resolutionId).items) ? resolved(props.__resolutionId).items : []).filter(i => typeof i?.url === 'string').map(i => ({url:i.url, label:String(i.source_label || i.title || i.url)}))}, children:[]}),\n      // Inline names that open a detail panel: the name is part of the sentence.\n      Entity:props => String(resolved(props.__resolutionId).value ?? props.value ?? ''),\n      AsyncImage:props => images(props, 1),\n      AsyncImageGroup:props => images(props, 8),\n      FileCite:props => {const s = resolved(props.__resolutionId), name = s.file_name || props.file_name;return name ? {type:'cite', props:{items:[], file:String(name)}, children:[]} : '';},\n      MemoryCite:() => '',\n      LearningQuiz:props => quiz(props, resolved(props.__resolutionId)),\n      Rating:props => rating(resolved(props.__resolutionId), props.data)\n    };\n    // A business rating (Yelp): stars, review count and the provider, as in a map's place list.\n    // The bound data is only a type marker ({$type:\"business_rating\"}); the numbers come resolved.\n    function rating(s, data) {\n      const d = data && typeof data === 'object' ? data : {};\n      const score = str(s.rating_label) || (num(d.rating) ? String(d.rating) : '');\n      if (!score) return '';\n      const count = str(s.review_count_label).replace(/^[(（]\\s*(.*?)\\s*[)）]$/, '$1') || (num(d.review_count) ? String(d.review_count) : '');\n      const a = s.attribution && typeof s.attribution === 'object' ? s.attribution : {}, by = str(a.provider_label), url = str(a.provider_url);\n      const source = by ? [count ? '· ' : ' · ', /^https?:\\/\\//.test(url) ? {type:'link', props:{href:url}, children:[by]} : by] : [];\n      return {type:'text', props:{size:'sm'}, children:[`★${score}${count ? t('dil.reviews', count) : ''}`, ...source]};\n    }\n    // Search images: the server resolved them to content URLs.\n    function images(props, max) {\n      const list = (Array.isArray(resolved(props.__resolutionId).images) ? resolved(props.__resolutionId).images : []).filter(i => typeof i?.content_url === 'string').slice(0, max);\n      const s = resolved(props.__resolutionId), ratio = String(s.frame_aspect_ratio || s.aspect_ratio || props.aspectRatio || '4:3'), width = s.frame_max_width || s.item_width || props.maxWidth || '180px';\n      const nodes = list.map(i => ({type:'image', props:{src:i.content_url, href:typeof i.url === 'string' ? i.url : '', alt:String(i.title || props.query || props.alt || t('dil.image')), width, ratio}, children:[]}));\n      // A group is a row of thumbnails in ChatGPT, not a stack of full-width pictures.\n      // With no image found ChatGPT shows the fallback (<AsyncImage fallback={<text>…</text>}/>).\n      return nodes.length > 1 ? {type:'image-group', props:{}, children:nodes} : nodes[0] || (props.fallback && typeof props.fallback === 'object' || typeof props.fallback === 'string' ? props.fallback : '');\n    }\n    function quiz(props, state) {\n      const questions = Array.isArray(state.questions) ? state.questions : Array.isArray(props.questions) ? props.questions : [];\n      const kids = [];\n      if (props.title || state.title) kids.push({type:'title', props:{size:'md'}, children:[String(props.title || state.title)]});\n      questions.forEach((q, n) => {\n        const options = Array.isArray(q?.options) ? q.options : [], correct = new Set([].concat(q?.correct_values || []).map(String));\n        kids.push({type:'text', props:{weight:'semibold'}, children:[`${n + 1}. ${q?.prompt ?? ''}`]});\n        kids.push({type:'radio-group', props:{}, children:options.map(o => ({type:'radio', props:{value:String(o?.value ?? '')}, children:[`${o?.value ? `${o.value}. ` : ''}${o?.label ?? ''}`]}))});\n        const right = options.filter(o => correct.has(String(o?.value)));\n        if (right.length) kids.push({type:'caption', props:{}, children:[t('dil.answer', right.map(o => o.value ?? o.label).join(t('dil.sep'))) + (right[0]?.feedback ? t('dil.feedback', right[0].feedback) : '')]});\n      });\n      return {type:'card', props:{}, children:kids};\n    }\n    const scope = {DIL, __dil:{jsx, Fragment}, GenUI:live?.genui || inert(), ...components};\n    // Other required components render their children; childless ones keep their main text.\n    const summary = props => ['title','label','text','value','summary','role_summary','name','query'].map(k => props[k]).find(v => typeof v === 'string' && v.trim());\n    for (const name of [].concat(dil.requiredComponents || [])) if (typeof name === 'string' && /^[A-Z][\\w$]*$/.test(name) && !(name in scope)) scope[name] = props => {const kids = [].concat(props.children ?? []).filter(c => c != null && c !== false);return kids.length ? {type:'Fragment', props:{}, children:kids} : summary(props) ? {type:'text', props:{}, children:[t('dil.component', name, summary(props))]} : '';};\n    // A program that fails after it has rendered (in code that runs afterwards) keeps what it rendered.\n    try {execute(dil.code, scope);} catch (e) {if (!tree) throw e;}\n    if (!tree) throw Error(t('dil.noRender'));\n    return resolveWidgets(plain(tree), dil);\n  }\n  // When the card program fails, ChatGPT's fallback text is used. What it leaves out is recovered\n  // without running the program: {tree, words} or null.\n  //  - tree: quizzes and search images the server resolved (componentResults), built from that\n  //    data; only questions and images the fallback text does not already have.\n  //  - words: text written in the program (string literals) and its constants that reads as words\n  //    and is in neither, in the order it appears (a quiz built in the code keeps its questions,\n  //    options and explanations there).\n  const RESCUED = new Set(['LearningQuiz', 'AsyncImage', 'AsyncImageGroup']);\n  const squeeze = s => String(s).replace(/\\s+/g, ' ').trim();\n  // A character code from text that may be malformed: one out of range is the replacement character.\n  const codePoint = n => Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : String.fromCharCode(0xfffd);\n  // The fallback is Markdown: \"01 &#124; Title\", \"\\*\". Compared as the text it shows.\n  const shownText = md => String(md).replace(/&#(\\d+);/g, (x, n) => codePoint(Number(n))).replace(/&#x([\\da-f]+);/gi, (x, n) => codePoint(parseInt(n, 16)))\n    .replace(/&(amp|lt|gt|quot|apos|nbsp);/g, (x, n) => ({amp:'&', lt:'<', gt:'>', quot:'\"', apos:\"'\", nbsp:' '})[n]).replace(/\\\\([\\\\`*_{}[\\]()#+\\-.!|<>~])/g, '$1');\n  // Recovering never stops the export: if anything in it fails, the fallback text alone is kept.\n  function rescued(dil) {try {return rescuedParts(dil);} catch {return null;}}\n  function rescuedParts(dil) {\n    const fallback = squeeze(shownText(dil?.fallbackMarkdown || '')), has = s => !!squeeze(s) && fallback.includes(squeeze(s));\n    const results = dil?.appData?.opGenui?.componentResults, answers = [];\n    const items = (results && typeof results === 'object' ? Object.entries(results) : []).filter(([, r]) => RESCUED.has(r?.componentName) && r.status !== 'failed' && r.state && typeof r.state === 'object').map(([id, r]) => {\n      // A question counts as there only with all its options: a fallback that lists the question alone\n      // still gets the whole question (options, answer, explanation), lettered as the data letters it.\n      // A question there with its options but without the explanation of its answer gets that line\n      // alone, naming the answer by its text: the fallback may letter the options in another order.\n      if (r.componentName === 'LearningQuiz') {\n        const listed = q => has(q?.prompt ?? '') && (Array.isArray(q?.options) ? q.options : []).every(o => has(o?.label ?? ''));\n        const all = Array.isArray(r.state.questions) ? r.state.questions : [], questions = all.filter(q => !listed(q));\n        for (const q of all.filter(listed)) {\n          const correct = new Set([].concat(q?.correct_values || []).map(String)), right = (q.options || []).filter(o => correct.has(String(o?.value)));\n          const feedback = right.map(o => o?.feedback).find(f => typeof f === 'string' && f.trim());\n          if (right.length && feedback && !has(feedback)) answers.push({prompt:String(q.prompt), line:t('dil.answer', right.map(o => String(o.label ?? o.value)).join(t('dil.sep'))) + t('dil.feedback', feedback)});\n        }\n        return questions.length ? [id, {...r, state:{...r.state, questions}}] : null;\n      }\n      const images = (Array.isArray(r.state.images) ? r.state.images : []).filter(i => typeof i?.content_url === 'string' && !fallback.includes(i.content_url));\n      return images.length ? [id, {...r, state:{...r.state, images}}] : null;\n    }).filter(Boolean);\n    let tree = null;\n    if (items.length) try {\n      const data = {...dil, code:'-', appData:{...dil.appData, opGenui:{...dil.appData.opGenui, componentResults:Object.fromEntries(items)}}};\n      tree = evaluate(data, (code, s) => s.DIL.render(s.__dil.jsx(s.__dil.Fragment, null, ...items.map(([id, r]) => s.__dil.jsx(s[r.componentName], {__resolutionId:id})))));\n    } catch {tree = null;}\n    if (answers.length) tree = {type:'Fragment', props:{}, children:[...(tree ? [tree] : []), ...answers.flatMap(a => [{type:'text', props:{weight:'semibold'}, children:[a.prompt]}, {type:'caption', props:{}, children:[a.line]}])]};\n    // Text and its order: the program's string literals (names of properties and values of\n    // properties that are not text are left out), then its constants. A long text counts as shown when\n    // the fallback has it anywhere. A short one (an option, a label) is added only between two long\n    // texts that are missing, as the options between a missing question and its missing explanation;\n    // elsewhere it is likely a label the fallback has, or a piece of a sentence it has.\n    const shown = squeeze(`${fallback} ${tree ? toMarkdown(tree) : ''}`), constants = [], long = x => x.length >= 12;\n    (function walk(v) {if (typeof v === 'string') constants.push(v); else if (Array.isArray(v)) v.forEach(walk); else if (v && typeof v === 'object') Object.values(v).forEach(walk);})(dil?.constants);\n    const seen = new Set(), all = [...literalTexts(dil?.code).filter(x => !x.isKey && !NOT_TEXT_KEY.test(x.key || '')).map(x => x.text), ...constants].map(squeeze).filter(x => readsAsWords(x) && !seen.has(x) && seen.add(x));\n    const missing = all.map(x => long(x) && !shown.includes(x));\n    const near = (i, step) => {for (let k = i + step; k >= 0 && k < all.length; k += step) if (long(all[k])) return k;return -1;};\n    // Before the first or after the last long text, a short one the fallback has as a whole line, list\n    // item, table cell or button (\"[重新测试]\") is shown; between two missing ones it is kept (an option).\n    const lines = new Set(shownText(dil?.fallbackMarkdown || '').split('\\n').flatMap(l => l.split('|')).map(l => squeeze(l.replace(/^\\s*(?:[#>*+-]+|\\d+[.)])\\s*/, '').replace(/\\*\\*|__/g, '').replace(/^\\[(.*)\\]$/, '$1'))).filter(Boolean));\n    const side = (k, x) => k < 0 ? !lines.has(x) : missing[k];\n    const words = all.filter((x, i) => {if (long(x)) return missing[i];const before = near(i, -1), after = near(i, 1);return (before >= 0 || after >= 0) && side(before, x) && side(after, x);});\n    return tree || words.length ? {tree, words} : null;\n  }\n  const NOT_TEXT_KEY = /^(?:id|key|type|kind|variant|tone|color|icon|size|align|justify|direction|style|className|class|href|src|url|locale\\w*|lang|\\w*(?:[Qq]uery|[Cc]ategory|Id|_id))$/;\n  // Words, not code: a letter of a script written without spaces (CJK, kana, hangul), Cyrillic or\n  // Arabic words, or two Latin words with no code punctuation. Not URLs, paths or CSS.\n  function readsAsWords(s) {\n    if (s.length < 2 || /^[a-z][\\w+.-]*:\\/\\/|^[#.\\/]|\\b\\d+(?:\\.\\d+)?(?:px|em|rem|vh|vw|deg|ms)\\b|^(?:rgba?|hsla?|var|calc|url)\\(/i.test(s)) return false;\n    if (/[\\u3040-\\u30ff\\u3400-\\u9fff\\uf900-\\ufaff\\uac00-\\ud7af]/.test(s) || /[\\u0400-\\u04ff\\u0600-\\u06ff]{3}/.test(s)) return true;\n    return (s.match(/(?:^|[\\s(])[A-Za-z\\u00c0-\\u024f]{2,}(?=[\\s,.;:!?)]|$)/g) || []).length >= 2 && !/[{}<>=;]|=>/.test(s);\n  }\n  // The string literals of compiled card code, in order, as {text, key, isKey}: key is the property\n  // a literal is the value of ({q:\"…\"}, {\"title\":\"…\"}, title=\"…\"); isKey marks a quoted property name.\n  // Template literals are read by their fixed parts.\n  function literalTexts(code) {\n    const s = String(code || ''), out = [];\n    const escape = at => {const c = s[at + 1], hex = n => codePoint(parseInt(s.slice(at + 2, at + 2 + n), 16) || 0x20);\n      if (c === 'n' || c === 'r' || c === 't') return [' ', 2];\n      // \\u{…}: at most six hex digits; anything else is read as the letter u.\n      if (c === 'u' && s[at + 2] === '{') {const end = s.indexOf('}', at);return end > at + 3 && end <= at + 9 ? [codePoint(parseInt(s.slice(at + 3, end), 16)), end - at + 1] : ['u', 2];}\n      if (c === 'u') return [hex(4), 6];\n      if (c === 'x') return [hex(2), 4];\n      return [c ?? '', 2];};\n    let previous = null, previousEnd = -1;\n    for (let i = 0; i < s.length; i++) {\n      const q = s[i];\n      if (q === '/' && s[i + 1] === '/') {const end = s.indexOf('\\n', i);if (end < 0) break;i = end;continue;}\n      if (q === '/' && s[i + 1] === '*') {const end = s.indexOf('*/', i + 2);if (end < 0) break;i = end + 1;continue;}\n      if (q !== '\"' && q !== \"'\" && q !== '`') continue;\n      const before = s.slice(Math.max(0, i - 60), i);\n      const key = previous && /^\\s*:\\s*$/.test(s.slice(previousEnd + 1, i)) ? previous.text : (before.match(/([A-Za-z_$][\\w$-]*)\\s*[:=]\\s*$/) || [])[1] || '';\n      let text = '', j = i + 1;\n      for (; j < s.length && s[j] !== q; j++) {\n        if (s[j] === '\\\\') {const [ch, n] = escape(j);text += ch;j += n - 1;continue;}\n        // A template literal's expression ends this part; its own strings are not read.\n        if (q === '`' && s[j] === '$' && s[j + 1] === '{') {out.push({text, key});text = '';let depth = 0;for (j += 1; j < s.length; j++) {if (s[j] === '{') depth++; else if (s[j] === '}' && --depth === 0) break;}continue;}\n        if (q !== '`' && s[j] === '\\n') break;\n        text += s[j];\n      }\n      const item = {text, key, isKey:/^\\s*:/.test(s.slice(j + 1, j + 3))};\n      out.push(item);previous = item;previousEnd = j;i = j;\n    }\n    return out;\n  }\n  // Code blocks and some charts are client-defined widgets whose content lives\n  // in content_references (linked by clientDefinedWidgets[id].refIndex).\n  // AppBlocks stay as widget nodes; they are exported as standalone HTML.\n  function widgetNode(invocationId, dil) {\n    const ref = (Array.isArray(dil?.contentReferences) ? dil.contentReferences : [])[dil?.clientDefinedWidgets?.[invocationId]?.refIndex];\n    const data = ref?.data, kind = data?.widget_type || ref?.category;\n    if (kind === 'code_block' && typeof data?.content === 'string') return {type:'code-block', props:{language:typeof data.language === 'string' ? data.language : '', value:data.content}, children:[]};\n    // A ready-made ChatGPT animation, named by matched_type.\n    if (isLearningViz(ref)) return learningVizNode(ref, dil.clientDefinedWidgets[invocationId].refIndex);\n    // A learning block that names no animation: keep the formula and its description.\n    if (ref?.category === 'learning_block' && typeof data?.content === 'string') {\n      const about = String(ref.matched_text || '').split('\\n')[0].trim();\n      return {type:'Fragment', props:{}, children:[{type:'math', props:{block:true, value:data.content}, children:[]}, ...(about ? [{type:'caption', props:{}, children:[about]}] : [])]};\n    }\n    // Writing blocks (the document view that replaced Canvas) hold Markdown.\n    if (kind === 'writing_block' && typeof data?.content === 'string') return {type:'writing-block', props:{value:data.content, variant:typeof data.variant === 'string' ? data.variant : ''}, children:[]};\n    // Maps pin places (Yelp-backed entities); the exported note keeps them as a place list.\n    if (ref?.category === 'map' && Array.isArray(data?.points)) return mapNode(data.points, dil.clientDefinedWidgets[invocationId].refIndex);\n    if ((ref?.category === 'visualization' || kind === 'visualization') && data?.content && typeof data.content === 'object') {\n      const c = data.content, pie = c.chartType === 'pie', kids = [];\n      if (c.meta?.title) kids.push({type:'text', props:{weight:'semibold'}, children:[String(c.meta.title)]});\n      if (c.meta?.description) kids.push({type:'text', props:{size:'sm', color:'secondary'}, children:[String(c.meta.description)]});\n      kids.push({type:pie ? 'pie-chart' : 'chart', props:{data:c.data, series:c.series, xAxis:pie ? c.nameKey || c.xKey : {dataKey:c.xKey}, showDots:c.chartType === 'line', height:280}, children:[]});\n      if (c.meta?.footer) kids.push({type:'text', props:{size:'sm', color:'tertiary'}, children:[String(c.meta.footer)]});\n      return {type:'box', props:{border:true, radius:'xl', padding:3, gap:2}, children:kids};\n    }\n    return null;\n  }\n  // ChatGPT's ready-made learning animations (about 1700 kinds, Nov 2026) are drawn by its own page;\n  // the message only names one (matched_type). Some hang on a formula the answer wrote\n  // (content_type 'canonical_formula', e.g. P = VI with voltage and resistance sliders), others hold\n  // only a placeholder (content_type 'placeholder', e.g. CHEMIOSMOSIS). Every kind is exported the\n  // same way: the picture, its formula if it has one, its description and a link that opens the\n  // animation on its own. \"chatgpt:learning:<refIndex>:<kind>\" becomes, when exporting (fast-content\n  // learningLinks), the animation's shared link, a link to its place in the conversation, or nothing.\n  // Words without vowels are abbreviations (DC, TCP, DNS, PCR) and stay in capitals.\n  const learningVizName = kind => String(kind || '').toLowerCase().split(/[_\\s]+/).filter(Boolean).map(w => /[aeiouy]/.test(w) ? w[0].toUpperCase() + w.slice(1) : w.toUpperCase()).join(' ');\n  const isPlaceholder = data => data?.content_is_placeholder === true || data?.content_type === 'placeholder';\n  const isLearningViz = ref => ref?.category === 'learning_block' && (isPlaceholder(ref.data) || (ref.data?.widget_type === 'learning_viz' && typeof ref.data?.matched_type === 'string' && ref.data.matched_type.trim() !== ''));\n  // The description ends with the starting values written for the model (\"Initial values:\\n- voltageVolts: 12\"); the picture shows them.\n  const learningVizAbout = text => String(text || '').replace(/\\n\\s*\\n[^\\n]*[:\\uff1a][ \\t]*(\\n[ \\t]*-[ \\t]*[\\w.]+[ \\t]*:[^\\n]*)+\\s*$/, '').trim();\n  // The same animation in a plain reply (no card), e.g. the first message of a chat opened from its\n  // shared link: its description is the whole reply.\n  const learningVizMarkdown = (ref, refIndex) => segments(learningVizNode(ref, refIndex)).map(s => toMarkdown(s.tree)).join('\\n\\n');\n  function learningVizNode(ref, refIndex) {\n    const kind = String(ref.data?.matched_type || '').trim(), name = learningVizName(kind) || t('dil.learningVizUnnamed');\n    const about = learningVizAbout(ref.matched_text), formula = !isPlaceholder(ref.data) && typeof ref.data?.content === 'string' ? ref.data.content.trim() : '';\n    const link = {type:'link', props:{href:`chatgpt:learning:${refIndex}:${kind.replace(/[^\\w]/g, '')}`}, children:[t('dil.learningVizOpen')]};\n    return {type:'Fragment', props:{}, children:[\n      {type:'learning-image', props:{refIndex, kind, name}, children:[]},\n      ...(formula ? [{type:'math', props:{block:true, value:formula}, children:[]}] : []),\n      ...(about ? [{type:'text', props:{}, children:[about]}] : []),\n      {type:'text', props:{}, children:[`🎞 ${t('dil.learningViz', name)} · `, link]}]};\n  }\n  const str = v => typeof v === 'string' && v.trim() ? v.trim() : '', num = v => typeof v === 'number' && Number.isFinite(v);\n  // The facts a map shows for one pinned place.\n  function placeOf(p) {\n    const e = p.entity && typeof p.entity === 'object' ? p.entity : {};\n    const lat = num(p.latitude) ? p.latitude : e.latitude, lng = num(p.longitude) ? p.longitude : e.longitude;\n    return {name:str(p.name) || str(e.name) || t('dil.unnamedPlace'), href:[e.website_url, e.provider_url].find(u => /^https?:\\/\\//.test(str(u))) || '',\n      category:str(p.category) || str(e.categories?.[0]), address:str(p.address) || str(e.address), description:str(p.description) || str(e.description),\n      rating:num(e.rating) ? `★${e.rating}${num(e.rating_scale) && e.rating_scale !== 5 ? `/${e.rating_scale}` : ''}${num(e.review_count) ? t('dil.reviews', e.review_count) : ''}` : '',\n      map:num(lat) && num(lng) ? `https://www.google.com/maps/search/?api=1&query=${lat},${lng}` : '', lat:num(lat) ? lat : null, lng:num(lng) ? lng : null};\n  }\n  // The map picture (copied from the page by the panel; \"map:<refIndex>\" until then),\n  // then the same places as a linked list with their facts.\n  function mapNode(points, refIndex) {\n    const places = points.filter(p => p && typeof p === 'object').map(placeOf);\n    if (!places.length) return null;\n    const picture = [{type:'map-image', props:{refIndex, count:places.length}, children:[]}];\n    const items = places.map(pl => {\n      const lines = [{type:'text', props:{}, children:[{type:'bold', props:{}, children:[pl.href ? {type:'link', props:{href:pl.href}, children:[pl.name]} : pl.name]}, ...[pl.category, pl.rating].filter(Boolean).map(f => ` · ${f}`)]}];\n      if (pl.address || pl.map) lines.push({type:'text', props:{}, children:[pl.address, ...(pl.map ? [pl.address ? ' · ' : '', {type:'link', props:{href:pl.map}, children:[t('dil.map')]}] : [])]});\n      if (pl.description) lines.push({type:'text', props:{}, children:[pl.description]});\n      return {type:'list-item', props:{}, children:lines};\n    });\n    return {type:'Fragment', props:{}, children:[{type:'text', props:{}, children:[`📍 ${t('dil.mapPlaces', places.length)}`]}, ...picture, {type:'list', props:{}, children:items}]};\n  }\n  function resolveWidgets(node, dil) {\n    if (!node || typeof node !== 'object') return node;\n    if (Array.isArray(node)) return node.map(n => resolveWidgets(n, dil));\n    if (node.type === '__chatgptClientDefinedWidget') return widgetNode(node.props?.invocationId, dil) || node;\n    return {...node, children:(node.children || []).map(n => resolveWidgets(n, dil))};\n  }\n  // Markdown-native constructs stay text; everything else is UI drawn as an image.\n  const inlineTypes = new Set(['bold','italic','code','link','strike','strikethrough','underline','math','badge','icon','cite','input','textarea','date-picker','favicon','label']);\n  // A slider's tick labels (marks:[{value, label}]) with their place along the track, 0–100.\n  const sliderMarks = p => {\n    const min = Number(p.min ?? 0), max = Number(p.max ?? 100);\n    return (Array.isArray(p.marks) ? p.marks : []).filter(m => m && typeof m === 'object' && Number.isFinite(Number(m.value)) && m.label != null && String(m.label).trim())\n      .map(m => ({label:String(m.label), pct:max > min ? Math.max(0, Math.min(100, (Number(m.value) - min) / (max - min) * 100)) : 0}));\n  };\n  // A button's classes. ChatGPT draws a button with no size at its large size (36px tall), and an\n  // outline or ghost button with a secondary color as grey text; block makes it full width.\n  const btnClass = p => {\n    const cls = s => String(s).replace(/[^\\w-]/g, ''), outline = p.variant === 'outline' || p.variant === 'ghost';\n    return `btn btn-${cls(p.size || 'lg')} btn-${cls(outline ? p.variant : p.color || 'primary')}${outline && p.color ? ` btn-tone-${cls(p.color)}` : ''}${p.block ? ' btn-block' : ''}${p.disabled ? ' btn-disabled' : ''}`;\n  };\n  const marksHtml = p =>{const marks = sliderMarks(p);return marks.length ? `<div class=\"slider-marks\">${marks.map(m => `<span style=\"left:${m.pct.toFixed(2)}%;transform:${m.pct <= 0 ? 'none' : m.pct >= 100 ? 'translateX(-100%)' : 'translateX(-50%)'}\">${escapeHtml(m.label)}</span>`).join('')}</div>` : '';};\n  // A date picker's value: \"2026-11-24\", or a range ({start, end} or [from, to]); else its placeholder.\n  const dateText = (value, placeholder) => {\n    const one = v => typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '';\n    const parts = Array.isArray(value) ? value.map(one) : value && typeof value === 'object' ? [one(value.start ?? value.from), one(value.end ?? value.to)] : [one(value)];\n    return parts.filter(Boolean).join(' – ') || one(placeholder);\n  };\n  const textOf = node => node == null || node === false || node === true ? '' : typeof node !== 'object' ? String(node) : Array.isArray(node) ? node.map(textOf).join('') : textOf(node.children);\n  const isInlineNode = node => node != null && (typeof node !== 'object' || (!Array.isArray(node) && inlineTypes.has(node.type) && !(node.type === 'math' && node.props?.block)));\n  const UI_CONTAINERS = new Set(['box','card','row','grid','grid-item']);\n  // Every component this renderer draws on purpose. Anything else is one ChatGPT added after it\n  // was written: its words (children and text props) are still written out, and the export names it.\n  // A popover's trigger and content are both shown, so nothing of it is lost.\n  const KNOWN_TYPES = new Set(['Fragment','__chatgptClientDefinedWidget','text','title','caption','code-block','writing-block','checkbox','radio','radio-group','select',\n    'segmented-control','slider','divider','spacer','button','table','table-row','table-cell','list','list-item','blockquote','image','image-group','map-image','learning-image','chart',\n    'pie-chart','svg','col','form','flow','flow-item','carousel','carousel-item','pressable','popover','popover-trigger','popover-content', ...inlineTypes, ...UI_CONTAINERS]);\n  const isUnknown = node => node != null && typeof node === 'object' && !Array.isArray(node) && typeof node.type === 'string' && !KNOWN_TYPES.has(node.type) && !SVG_TAGS.has(node.type);\n  // Props whose text a reader sees, in reading order. Other props count only when they read as\n  // words (a space or a non-Latin letter), so codes (\"primary\", \"row\"), colors, lengths and URLs stay out.\n  // value and name are often codes (\"opt_a\"), so they too must read as words, or be a number.\n  const TEXT_PROPS = ['title','heading','headline','name','label','prefix','value','suffix','unit','text','content','description','subtitle','tagline','caption','message','body','summary','detail','hint','note','placeholder','footer'];\n  const LOOSE_PROPS = ['value','name'];\n  const NOT_TEXT_PROPS = new Set(['key','id','className','style','href','url','src','link','image','icon','d','points','transform','viewBox','font','fontFamily','shadow','border','gradient','filter','animation','transition','__bind','__on']);\n  const notWords = s => /^[a-z][\\w+.-]*:\\/\\/|^(?:#|rgba?\\(|hsla?\\(|var\\(|calc\\(|linear-gradient)|\\b\\d+(?:\\.\\d+)?(?:px|em|rem|vh|vw|deg|ms)\\b|^[\\w.-]*$/i.test(s);\n  // {line, lists}: single values for one line, and arrays (items, tags, steps) as lists.\n  function propParts(props, shown = '') {\n    const p = props || {}, line = [], lists = [], seen = [String(shown)];\n    const number = s => /^[-+]?\\d[\\d.,\\s]*%?$/.test(s);\n    // strict: only text that reads as words; loose: words or a number.\n    const word = (v, mode) => {\n      if (typeof v === 'number') return Number.isFinite(v) && mode !== 'strict' ? String(v) : '';\n      const s = typeof v === 'string' ? v.trim() : '';\n      return s && (!mode || !notWords(s) || (mode === 'loose' && number(s))) ? s : '';\n    };\n    const item = v => v && typeof v === 'object' && !Array.isArray(v) ? propParts(v).line.join(' · ') : word(v, 'strict');\n    const keys = [...TEXT_PROPS.filter(k => k in p), ...Object.keys(p).filter(k => !TEXT_PROPS.includes(k) && !NOT_TEXT_PROPS.has(k))];\n    for (const k of keys) {\n      const v = p[k];\n      if (Array.isArray(v)) {const items = v.map(item).filter(Boolean);if (items.length) lists.push(items);continue;}\n      // A nested object with words of its own ({title, value}) reads as one more value.\n      const w = v && typeof v === 'object' ? (TEXT_PROPS.some(t => t in v) ? propParts(v).line.join(' · ') : '') : word(v, LOOSE_PROPS.includes(k) ? 'loose' : TEXT_PROPS.includes(k) ? '' : 'strict');\n      if (w) line.push(w);\n    }\n    // Text the children already show, or another value already holds (\"1\" next to \"A. 1 倍\"), is not repeated.\n    const all = [...line, ...lists.flat()];\n    const keep = (w, i, arr) => !seen.some(s => s.includes(w)) && arr.indexOf(w) === i && !all.some(o => o !== w && o.includes(w));\n    return {line:line.filter(keep), lists:lists.map(l => l.filter((w, i, arr) => arr.indexOf(w) === i)).filter(l => l.length)};\n  }\n  // An option of a kind this renderer does not know, in a radio group, is written and drawn as a\n  // radio: its value is the selection key, not text, and its other words come before its children.\n  function asRadio(c) {\n    if (!isUnknown(c)) return c;\n    const {value, ...rest} = c.props || {}, shown = textOf(c.children).trim(), {line, lists} = propParts(rest, shown), words = [...line, ...lists.flat()].join(' · ');\n    return {type:'radio', props:value === undefined ? {} : {value}, children:words ? [words, ...(shown ? [' · '] : []), ...(c.children || [])] : c.children || []};\n  }\n  // The names a tree uses that this renderer does not know, once each (drawn SVG is left out).\n  function unknownComponents(tree) {\n    const out = new Set();\n    (function walk(n) {if (!n || typeof n !== 'object') return;if (Array.isArray(n)) return n.forEach(walk);if (n.type === 'svg') return;if (isUnknown(n)) out.add(n.type);walk(n.children);})(tree);\n    return [...out].sort();\n  }\n  const headingLevel = {'3xl':1, '2xl':1, xl:1, lg:2, md:3, sm:4, xs:5};\n  const optionLabel = (options, value) => {const hit = (Array.isArray(options) ? options : []).find(o => (o && typeof o === 'object' ? o.value : o) === value);return hit && typeof hit === 'object' ? hit.label ?? hit.value : hit ?? value ?? '';};\n  const formatNumber = value => typeof value === 'number' ? String(Math.round(value * 100) / 100) : String(value ?? '');\n  function chartModel(p, pie) {\n    const rows = Array.isArray(p.data) ? p.data.filter(r => r && typeof r === 'object') : [];\n    const xKey = typeof p.xAxis === 'string' ? p.xAxis : p.xAxis?.dataKey || p.nameKey || Object.keys(rows[0] || {})[0];\n    let series = (Array.isArray(p.series) ? p.series : []).filter(s => s && s.dataKey);\n    if (!series.length && rows[0]) series = Object.keys(rows[0]).filter(k => k !== xKey && typeof rows[0][k] === 'number').map(dataKey => ({dataKey}));\n    return {rows, xKey, series:pie ? series.slice(0, 1) : series};\n  }\n  // Parentheses and spaces would end a Markdown link target early.\n  const mdUrl = url => String(url ?? '').replace(/[()\\s<>]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);\n  // Alt text stays on one line and cannot close the brackets or set an Obsidian width.\n  const altText = alt => String(alt ?? '').replace(/[[\\]|]/g, ' ').replace(/\\s+/g, ' ').trim();\n  // UI text is plain text: what the card shows is what the reader should see. Characters\n  // that Markdown or Obsidian would read as syntax get a backslash; the rest is left as is\n  // so the export stays readable. A \"$\" is a dollar sign: two prices in one paragraph\n  // (\"$8.99 … $8.98\") would otherwise be read as a math formula.\n  const word = /[\\p{L}\\p{N}]/u;\n  const plainMd = s => String(s)\n    .replace(/\\\\(?=[!-/:-@[-`{-~])/g, '\\\\\\\\')\n    .replace(/[*`$[\\]]/g, '\\\\$&')\n    // snake_case stays; \"__init__\" or \"_x_\" would be emphasis.\n    .replace(/_/g, (m, i, t) => word.test(t[i - 1] || '') && word.test(t[i + 1] || '') ? m : '\\\\_')\n    .replace(/<(?=[A-Za-z/!?])/g, '\\\\<').replace(/&(?=#?\\w+;)/g, '\\\\&')\n    .replace(/~~|==|%%/g, m => m.split('').map(c => '\\\\' + c).join(''))\n    // \"#tag\" is an Obsidian tag and \"# x\" at a line start a heading.\n    .replace(/(^|\\s)#/g, '$1\\\\#')\n    // A quote marker at a line start, and a line of only --- or === (a rule, or a setext\n    // heading for the line above). List markers render much the same as the text.\n    .replace(/^([ \\t]*)(>|-{3,}\\s*$|={3,}\\s*$)/gm, '$1\\\\$2');\n  // A code span holds its text literally; the fence is longer than any backtick run inside.\n  // A line struck through by its style (lineThrough) reads as ~~…~~ line by line, since\n  // a strikethrough cannot span a line break; spaces around it stay outside.\n  const strikeMd = (t, p) => p.lineThrough ? t.split('\\n').map(l => l.replace(/^(\\s*)(\\S[\\s\\S]*?)(\\s*)$/, '$1~~$2~~$3')).join('\\n') : t;\n  const codeSpan = t => {const fence = '`'.repeat(Math.max(1, ...Array.from(t.matchAll(/`+/g), m => m[0].length + 1))), pad = /^`|`$/.test(t) ? ' ' : '';return `${fence}${pad}${t}${pad}${fence}`;};\n  // fn applied to the Markdown outside its code blocks (``` fences at the start of a line), which\n  // are left as written.\n  const outsideCode = (md, fn) => {const kept = [];\n    return fn(md.replace(/^(`{3,})[^\\n]*\\n[\\s\\S]*?\\n\\1`*[ \\t]*$/gm, m => `\\u0003${kept.push(m) - 1}\\u0003`)).replace(/\\u0003(\\d+)\\u0003/g, (_, n) => kept[n]);};\n  // The finished Markdown: spaces at line ends dropped and blank lines kept to one, outside code\n  // blocks only; a code block keeps its lines as written. Its fence may follow a list marker or\n  // indent, or \"> \". ends: false keeps the spaces at line ends and the ends of the text (only the\n  // blank lines are kept to one: what is left where a picture was taken out).\n  function tidyMarkdown(md, {ends = true} = {}) {\n    const out = [];let fence = '', blank = 0;\n    for (const line of md.split('\\n')) {\n      const body = line.replace(/^[ \\t]*(?:>[ \\t]?)*[ \\t]*(?:(?:[-*+]|\\d+\\.)[ \\t]+)?/, '');\n      if (fence) {out.push(line);if (body.startsWith(fence) && /^`+[ \\t]*$/.test(body)) fence = '';continue;}\n      const open = body.match(/^`{3,}/), plain = ends ? line.replace(/[ \\t]+$/, '') : line;\n      if (open) fence = open[0];\n      if (plain === '') {if (blank++) continue;} else blank = 0;\n      out.push(plain);\n    }\n    return ends ? out.join('\\n').trim() : out.join('\\n');\n  }\n  function toMarkdown(tree, {widget = id => t('dil.appToken', id)} = {}) {\n    const cell = s => s.replace(/\\|/g, '\\\\|').replace(/\\s*\\n+\\s*/g, '<br>').trim();\n    function inline(node) {\n      if (node == null || node === false || node === true) return '';\n      if (typeof node !== 'object') return plainMd(node);\n      if (Array.isArray(node)) return node.map(inline).join('');\n      const p = node.props || {};\n      switch (node.type) {\n        case 'bold': return `**${inline(node.children)}**`;\n        case 'italic': return `*${inline(node.children)}*`;\n        case 'strike': case 'strikethrough': return `~~${inline(node.children)}~~`;\n        case 'code': return codeSpan(textOf(node.children));\n        case 'link': {const url = mdUrl(p.href || p.url), text = inline(node.children);return url ? `[${text || url}](${url})` : text;}\n        case 'cite': {if (p.file) return t('dil.fileCite', plainMd(p.file));const items = Array.isArray(p.items) ? p.items : [];return items.length ? t('dil.cite', items.map(i => `[${plainMd(i.label)}](${mdUrl(i.url)})`).join(t('dil.sep'))) : '';}\n        case 'input': case 'textarea': return t('dil.input', plainMd(p.value || p.placeholder || ''));\n        case 'date-picker': return t('dil.date', plainMd(dateText(p.value, p.placeholder)));\n        case 'math': return `$${p.value ?? textOf(node.children)}$`;\n        // An inline icon before the label renders as nothing; its space goes with it.\n        case 'badge': return t('dil.badge', inline(node.children).trim());\n        case 'icon': case 'button': return '';\n        default: return isUnknown(node) ? [...unknownWords(node), inline(node.children)].filter(Boolean).join(' · ') : inline(node.children);\n      }\n    }\n    // A component this renderer does not know: its text props (one line, then lists), then its children.\n    const unknownWords = node => {const {line, lists} = propParts(node.props, textOf(node.children));return [...line, ...lists.flat()].map(plainMd);};\n    function unknown(node, depth, ui) {\n      const {line, lists} = propParts(node.props, textOf(node.children));\n      const head = [line.map(plainMd).join(' · '), ...lists.map(l => l.map(x => `- ${plainMd(x)}`).join('\\n'))].filter(Boolean).join('\\n\\n');\n      const body = blocks(node.children, depth, ui);\n      return head && body && !head.includes('\\n') && !body.includes('\\n') ? `${head} · ${body}` : [head, body].filter(Boolean).join('\\n\\n');\n    }\n    // Consecutive inline children form one paragraph; block children are separate.\n    function blocks(children, depth, ui) {\n      const out = [];let run = [];\n      const flush = () => {const text = inline(run).trim();if (text) out.push(text);run = [];};\n      for (const child of [].concat(children ?? [])) {\n        if (isInlineNode(child)) {run.push(child);continue;}\n        flush();const text = block(child, depth, ui);if (text && text.trim()) out.push(text.trim());\n      }\n      flush();\n      return out.join('\\n\\n');\n    }\n    function table(node) {\n      // A cell with colSpan:n is followed by n-1 empty cells, so the next cell stays in its column.\n      const span = c => Math.max(1, Math.min(12, Math.floor(Number(c.props?.colSpan)) || 1));\n      // An unknown row or cell is still one: its cells, or its own text in a single cell.\n      const cellsOf = r => {const cs = (r.children || []).filter(c => c?.type === 'table-cell' || isUnknown(c));return cs.length || r.type === 'table-row' ? cs : [r];};\n      const rows = (node.children || []).filter(r => r?.type === 'table-row' || isUnknown(r)).map(r => cellsOf(r).flatMap(c => [c, ...Array(span(c) - 1).fill(null)]));\n      if (!rows.length) return '';\n      // GFM needs a header row; without a marked one the first row serves (cards\n      // often style their header row as text instead of setting header).\n      const width = Math.max(...rows.map(r => r.length)), single = rows.length === 1 && !rows[0].some(c => c?.props?.header);\n      const fill = r => {const out = r.map(c => c ? cell(c.type === 'table-cell' ? blocks(c.children) : unknown(c, 0, false)) : '');while (out.length < width) out.push('');return out;};\n      const body = single ? rows : rows.slice(1);\n      const aligns = Array.from({length:width}, (_, i) => (body.find(r => r[i]) || rows[0])[i]?.props?.align);\n      const line = cells => `| ${cells.join(' | ')} |`;\n      return [line(single ? Array(width).fill(' ') : fill(rows[0])), line(aligns.map(a => a === 'end' || a === 'right' ? '---:' : a === 'center' ? ':---:' : '---')), ...body.map(r => line(fill(r)))].join('\\n');\n    }\n    function list(node, depth) {\n      const numbered = node.props?.marker === 'number';let n = 0;\n      return (node.children || []).filter(i => i?.type === 'list-item' || isUnknown(i)).map(item => {\n        const marker = numbered ? `${++n}.` : '-', pad = ' '.repeat(marker.length + 1);\n        const known = item.type === 'list-item', kids = known ? item.children || [] : [];\n        const own = outsideCode(known ? blocks(kids.filter(c => c?.type !== 'list'), depth) : unknown(item, depth, false), s => s.replace(/\\n\\n+/g, '\\n'));\n        const nested = kids.filter(c => c?.type === 'list').map(l => list(l, depth + 1).split('\\n').map(x => pad + x).join('\\n'));\n        // A checkbox item is a task-list item, not a bullet holding a checkbox.\n        const first = `${marker} ${own.split('\\n').join(`\\n${pad}`)}`.replace(/^(-|\\d+\\.) - \\[( |x)\\] /, (_, m, x) => `${m} [${x}] `);\n        return [first, ...nested].join('\\n');\n      }).join('\\n');\n    }\n    function chartTable(p, pie) {\n      const {rows, xKey, series} = chartModel(p, pie);\n      if (!rows.length || !series.length) return t('dil.chartEmpty');\n      const head = [xKey, ...series.map(s => s.label || s.dataKey)].map(plainMd).map(cell);\n      return [`| ${head.join(' | ')} |`, `| ${head.map((_, i) => i ? '---:' : '---').join(' | ')} |`, ...rows.map(r => `| ${[r[xKey], ...series.map(s => `${formatNumber(r[s.dataKey])}${s.valueSuffix || ''}`)].map(v => cell(plainMd(v ?? ''))).join(' | ')} |`)].join('\\n');\n    }\n    // ui: inside a UI container, where titles are emphasis rather than headings.\n    function block(node, depth = 0, ui = false) {\n      if (node == null || node === false || node === true) return '';\n      if (typeof node !== 'object') return plainMd(node);\n      if (Array.isArray(node)) return blocks(node, depth, ui);\n      const p = node.props || {}, inUi = ui || UI_CONTAINERS.has(node.type);\n      switch (node.type) {\n        case 'text': case 'caption': return strikeMd(inline(node.children), p);\n        case 'title': return ui ? `**${strikeMd(inline(node.children), p)}**` : `${'#'.repeat(headingLevel[p.size] || 3)} ${strikeMd(inline(node.children), p)}`;\n        case 'math': return p.block ? `$$\\n${p.value ?? ''}\\n$$` : `$${p.value ?? ''}$`;\n        case 'code-block': {const value = String(p.value ?? '').replace(/^(?:[ \\t]*\\n)+/, '').replace(/\\s+$/, ''), fence = '`'.repeat(Math.max(3, ...Array.from(value.matchAll(/`+/g), m => m[0].length + 1)));return `${fence}${/^[\\w+#.-]+$/.test(p.language) ? p.language : ''}\\n${value}\\n${fence}`;}\n        case 'divider': return '---';\n        case 'writing-block': return String(p.value ?? '').trim();\n        case 'table': return table(node);\n        case 'list': return list(node, depth);\n        case 'blockquote': return blocks(node.children, depth, ui).split('\\n').map(l => l ? `> ${l}` : '>').join('\\n');\n        case 'checkbox': return `- [${p.checked ? 'x' : ' '}] ${inline(node.children)}`;\n        case 'radio-group': return (node.children || []).map(asRadio).filter(r => r?.type === 'radio').map(r => `- ${String(r.props?.value) === String(p.value) ? '(•)' : '( )'} ${inline(r.children)}`).join('\\n');\n        // Tick labels follow the value; after a full-width bracket no space is needed.\n        case 'slider': {const marks = sliderMarks(p), text = t('dil.slider', formatNumber(p.value), formatNumber(p.min ?? 0), formatNumber(p.max ?? 100));return marks.length ? `${text}${/\\uff09$/.test(text) ? '' : ' '}\\u00b7 ${marks.map(m => plainMd(m.label)).join(' / ')}` : text;}\n        case 'segmented-control': return t('dil.options', (Array.isArray(p.options) ? p.options : []).map(o => {const label = plainMd(optionLabel([o], o?.value ?? o));return (o?.value ?? o) === p.value ? `**${label}**` : label;}).join(' / '));\n        case 'select': return t('dil.select', plainMd(optionLabel(p.options, p.value)));\n        case 'image': return p.src ? `![${altText(p.alt)}](${p.src})` : '';\n        // Obsidian reads \"|width\" in the alt text as the display width.\n        case 'image-group': return (node.children || []).filter(i => i?.props?.src).map(i => `![${altText(i.props.alt)}|200](${i.props.src})`).join(' ');\n        // Replaced by the drawn map picture in a ZIP export; dropped elsewhere.\n        case 'map-image': return `![${t('dil.mapPlaces', p.count)}](map:${p.refIndex})`;\n        // Replaced by the picture copied from the page in a ZIP or HTML export; dropped elsewhere.\n        case 'learning-image': return `![${altText(t('dil.learningViz', p.name))}](learning:${p.refIndex})`;\n        case 'chart': return chartTable(p, false);\n        case 'pie-chart': return chartTable(p, true);\n        case 'svg': {const labels = [];(function collect(n) {if (!n || typeof n !== 'object') return;if (Array.isArray(n)) return n.forEach(collect);if (n.type === 'text' || n.type === 'tspan') {const t = textOf(n).trim();if (t) labels.push(t);return;}collect(n.children);})(node.children);return labels.length ? t('dil.diagram', labels.join(' · ')) : t('dil.diagramEmpty');}\n        case 'row': {const parts = (node.children || []).map(c => isInlineNode(c) ? inline(c).trim() : block(c, depth, true).trim()).filter(Boolean);return parts.every(x => !x.includes('\\n')) ? parts.join(' · ') : parts.join('\\n\\n');}\n        case '__chatgptClientDefinedWidget': return widget(p.invocationId);\n        default: return isUnknown(node) ? unknown(node, depth, inUi) : isInlineNode(node) ? inline(node) : blocks(node.children, depth, inUi);\n      }\n    }\n    return tidyMarkdown(block(tree));\n  }\n  // Text a card shows only in another state (another tab, an expanded section, a\n  // checked box): the program is run again with one state changed at a time, and the\n  // lines the default view does not have are kept. A boolean is flipped; a text state\n  // takes the other options of the tab bar, select or radio group bound to it. States\n  // are not combined, and numbers (sliders) are left at their default.\n  function stateVariants(dil, execute, {limit = 16, widget} = {}) {\n    const states = [], base = evaluate(dil, execute, {states});\n    // A control's own markers (bold current option, [x], (•)) differ in every state.\n    const norm = line => line.replace(/\\*\\*/g, '').replace(/\\[[x ]\\]|\\([• ]\\)/g, '').replace(/\\s+/g, ' ').trim();\n    // Rules, and a select or tab bar echoing its own choice, carry no content.\n    const choiceLine = new RegExp(`^(?:${['dil.select', 'dil.options'].map(k => t(k, '\\u0001').split('\\u0001')[0].replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')).join('|')})`);\n    // Compared line by line, except that a fenced code block or a $$ formula is one unit (its\n    // lines kept as written: a repeated \"$$\" or \");\" inside must not be dropped), and a table\n    // keeps its header so the rows that changed still read as a table.\n    function unitsOf(md) {\n      const lines = md.split('\\n'), out = [];\n      for (let i = 0; i < lines.length; i++) {\n        const line = lines[i].trim(), fence = line.match(/^(`{3,}|~{3,})/);\n        if (fence || line === '$$') {\n          const close = fence ? new RegExp(`^${fence[1][0] === '`' ? '`' : '~'}{${fence[1].length},}\\\\s*$`) : /^\\$\\$$/;\n          let j = i + 1;while (j < lines.length && !close.test(lines[j].trim())) j++;\n          out.push({text:lines.slice(i, j + 1).join('\\n').trim()});i = j;continue;\n        }\n        if (/^\\|.*\\|$/.test(line) && /^\\|\\s*:?-{3,}/.test((lines[i + 1] || '').trim())) {\n          let j = i + 2;while (j < lines.length && /^\\|.*\\|$/.test(lines[j].trim())) j++;\n          out.push({head:[line, lines[i + 1].trim()], rows:lines.slice(i + 2, j).map(l => l.trim())});i = j - 1;continue;\n        }\n        if (line && !/^(---|>)$/.test(line) && !choiceLine.test(line)) out.push({line});\n      }\n      return out;\n    }\n    // A table's first line counts too: without a header cell it is a data row.\n    const keysOf = u => u.rows ? [u.head[0], ...u.rows].map(norm) : [u.line != null ? norm(u.line) : `\\u0000${u.text}`];\n    const seen = new Set(unitsOf(toMarkdown(base, {widget})).flatMap(keysOf));\n    const fresh = key => {if (!key || seen.has(key)) return false;seen.add(key);return true;};\n    // The other choices of the controls bound to a state: by the setter passed to them when the card\n    // passes it directly (onChange:setX), else by the control showing the state's current value.\n    const choicesOf = n => [...(Array.isArray(n.props?.options) ? n.props.options : []).map(o => o && typeof o === 'object' ? o.value : o), ...(n.children || []).filter(c => c?.props && 'value' in c.props && c.type !== 'text').map(c => c.props.value)];\n    // Controls by their place in the tree, to find the same control in another state's tree.\n    const controls = (tree, test) => {const out = [];(function walk(n, at) {if (!n || typeof n !== 'object') return;if (Array.isArray(n)) return n.forEach((c, i) => walk(c, `${at}.${i}`));if (test(n.props || {}, n)) out.push({n, at});walk(n.children, `${at}/`);})(tree, '');return out;};\n    const options = (key, value) => {\n      const found = [], bound = controls(base, p => p.__bind === key).map(x => x.n);\n      let hits = controls(base, (p, n) => p.value === value && n.type !== 'radio' && p.__bind == null);\n      // Several unbound controls show this value (two dropdowns both at \"all\"): keep the ones that\n      // follow the state when it is set to one of their other choices.\n      if (!bound.length && hits.length > 1) hits = hits.filter(({n, at}) => {\n        const other = choicesOf(n).find(v => v !== value);if (other === undefined) return false;\n        try {return controls(evaluate(dil, execute, {overrides:{[key]:other}}), () => true).find(x => x.at === at)?.n.props?.value === other;} catch {return false;}\n      });\n      for (const n of bound.length ? bound : hits.map(x => x.n)) {\n        const p = n.props || {};\n        {\n          for (const o of Array.isArray(p.options) ? p.options : []) found.push({value:o && typeof o === 'object' ? o.value : o, label:String(o && typeof o === 'object' ? o.label ?? o.value : o)});\n          for (const c of n.children || []) if (c?.props && 'value' in c.props && c.type !== 'text') found.push({value:c.props.value, label:textOf(c.children).trim() || String(c.props.value)});\n        }\n      }\n      return found.filter((o, i) => o.value !== value && found.findIndex(x => x.value === o.value) === i);\n    };\n    // Each state's tries in turn (every state's first other choice, then every second, ...), so a\n    // long dropdown cannot use up the limit before a tab bar or a switch further down is tried.\n    const perState = states.map(s => typeof s.value === 'boolean' ? [{key:s.key, value:!s.value, label:t(s.value ? 'dil.whenOff' : 'dil.whenOn', s.key)}]\n      : typeof s.value === 'string' ? options(s.key, s.value).map(o => ({key:s.key, value:o.value, label:t('dil.whenChosen', o.label)})) : []);\n    // What is tried is chosen that way; it is listed in the card's own order (a tab bar's choices together).\n    const picked = [];\n    for (let round = 0; perState.some(list => list.length > round); round++) perState.forEach((list, s) => {if (list[round]) picked.push({s, round, t:list[round]});});\n    const tries = picked.slice(0, limit).sort((a, b) => a.s - b.s || a.round - b.round).map(x => x.t);\n    const out = [];\n    for (const t of tries.slice(0, limit)) {\n      let md;\n      try {md = toMarkdown(evaluate(dil, execute, {overrides:{[t.key]:t.value}}), {widget});} catch {continue;}\n      const kept = unitsOf(md).flatMap(u => {\n        if (!u.rows) return fresh(keysOf(u)[0]) ? [u.line ?? u.text] : [];\n        const headChanged = fresh(norm(u.head[0])), rows = u.rows.filter(r => fresh(norm(r)));\n        return headChanged || rows.length ? [[...u.head, ...rows].join('\\n')] : [];\n      });\n      if (kept.length) out.push({key:t.key, value:t.value, label:t.label, md:kept.join('\\n\\n')});\n    }\n    return out;\n  }\n  // Top-level prose and Markdown constructs stay Markdown; every other\n  // top-level component (box, card, grid, chart, ...) becomes a card image.\n  const proseTypes = new Set(['code-block','writing-block','image','image-group','map-image','learning-image','text','title','divider','bold','italic','strike','strikethrough','code','link','cite','math','caption','table','list','blockquote','__chatgptClientDefinedWidget']);\n  function segments(tree) {\n    const flat = [], out = [];\n    const add = node => {\n      if (node == null || node === false || node === true || node === '') return;\n      if (Array.isArray(node)) return node.forEach(add);\n      if (node.type === 'Fragment') return node.children.forEach(add);\n      flat.push(node);\n    };\n    add(tree);\n    for (const node of flat) {\n      const prose = typeof node !== 'object' || proseTypes.has(node.type);\n      if (prose && out.at(-1)?.kind === 'md') out.at(-1).tree.children.push(node);\n      else out.push(prose ? {kind:'md', tree:{type:'Fragment', props:{}, children:[node]}} : {kind:'card', tree:node});\n    }\n    return out;\n  }\n  // Tokens measured on chatgpt.com (Oct 2026); an approximation, not a pixel copy.\n  // A run without spaces (a long URL or \"AAAA…\") breaks anywhere, as on the page,\n  // instead of running past the card's edge.\n  const CARD_CSS = `.dil-root{display:block;width:700px;padding:10px;box-sizing:border-box;font:16px/26px -apple-system,\"Segoe UI\",__CJK__,system-ui,sans-serif;color:#0d0d0d;background:#fff}\n.dil-root *{box-sizing:border-box;overflow-wrap:anywhere}.dil-root p{margin:0}\n.card{display:flex;flex-direction:column;gap:12px;border:1px solid rgba(13,13,13,.1);border-radius:16px;padding:12px;background:#fff}\n.box{display:flex;flex-direction:column;min-width:0}.box.dir-row{flex-direction:row}.box.form-row{flex-direction:row;align-items:center;gap:8px}.box.form-row>.input{flex:1 1 auto;min-width:0}.btn-disabled,.btn[disabled]{opacity:.5;cursor:default}.row{display:flex;flex-direction:row;align-items:center;gap:8px;min-width:0}.row.dir-col{flex-direction:column;align-items:stretch}\n.carousel{display:flex;flex-direction:row;gap:12px;overflow:hidden;min-width:0}.carousel-item{flex:none;display:flex;flex-direction:column;min-width:0;max-width:100%}mark{background:rgba(2,133,255,.13);color:inherit;border-radius:3px;padding:0 1px}\n.grid{display:grid;gap:8px}.flow{grid-auto-rows:1fr}[data-fill]{align-self:stretch}.grid-item{display:flex;flex-direction:column;min-width:0}.grid-item>*{flex:1 1 auto}\n.fs-2xs{font-size:11px;line-height:14px}.fs-xs{font-size:12px;line-height:16px}.fs-sm{font-size:14px;line-height:20px}.fs-md{font-size:16px;line-height:26px}.fs-lg{font-size:18px;line-height:28px}.fs-xl{font-size:20px;line-height:28px}\n.fw-regular{font-weight:400}.fw-medium{font-weight:500}.fw-semibold{font-weight:600}.fw-bold{font-weight:700}\n.c-secondary{color:#5d5d5d}.c-tertiary{color:#8f8f8f}.c-success{color:#2f8f46}.c-danger{color:#e02e2a}.c-warning{color:#d25e28}.c-accent,.c-info{color:#3a83f7}.tnum{font-variant-numeric:tabular-nums}\n.title{font-weight:600}.ts-xs{font-size:12px;line-height:16px}.ts-sm{font-size:14px;line-height:20px}.ts-md{font-size:16px;line-height:26px}.ts-lg{font-size:18px;line-height:28px}.ts-xl{font-size:20px;line-height:28px}.ts-2xl{font-size:24px;line-height:32px}.ts-3xl{font-size:30px;line-height:38px}\n.caption{font-size:14px;line-height:18px;color:#5d5d5d}\n.cb{display:flex;align-items:center;gap:8px}.cb-box{flex:none;width:16px;height:16px;border:1.5px solid #8f8f8f;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;line-height:1;color:#fff}.cb-box.on{background:#0d0d0d;border-color:#0d0d0d}\n.radios{display:flex;flex-direction:column;gap:8px}.radios.dir-row{flex-direction:row;flex-wrap:wrap;gap:16px}.rb{flex:none;width:16px;height:16px;border:1.5px solid #8f8f8f;border-radius:50%;display:inline-flex;align-items:center;justify-content:center}.rb.on{border-color:#0d0d0d}.rb-dot{width:8px;height:8px;border-radius:50%;background:#0d0d0d}\n.hr{border:0;border-top:1px solid rgba(13,13,13,.1);margin:4px 0;width:100%}\n.tbl{width:100%;border-collapse:collapse;font-size:14px;line-height:20px}.tbl th,.tbl td{padding:8px 8px 8px 0;text-align:left;vertical-align:top;border-bottom:1px solid rgba(13,13,13,.05)}.tbl th{font-weight:600;border-bottom-color:rgba(13,13,13,.1)}.tbl tr:last-child td{border-bottom:0}\n.lst{margin:0;padding-left:28px}.lst li{margin:2px 0}.bq{margin:0;padding-left:16px;border-left:3px solid #e3e3e3;color:#5d5d5d}\n.badge{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:9999px;font-size:12px;line-height:20px;font-weight:500;background:#f3f3f3;color:#5d5d5d;white-space:nowrap}.b-success{background:rgba(4,184,76,.15);color:#3a843f}.b-danger{background:#fff0f0;color:#e02e2a}.b-warning{background:#fdf5f1;color:#d25e28}.b-info,.b-accent{background:#e8f1fe;color:#2c67c5}\n.icon{display:inline-flex;align-items:center;justify-content:center;width:1em;line-height:1;vertical-align:-.125em}.icon svg{display:block;flex:none;width:1em;height:1em}.icon-xs{font-size:12px}.icon-sm{font-size:14px}.icon-md{font-size:16px}.icon-lg{font-size:20px}.icon-xl{font-size:24px}\n.btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;border-radius:9999px;font-size:14px;line-height:20px;font-weight:500;padding:5px 12px;white-space:nowrap;background:#0d0d0d;color:#fff;border:1px solid transparent}.btn-sm{padding:3px 13px}.btn-lg{padding:7px 16px}.btn-block{display:flex;width:100%}.btn-secondary{background:#f3f3f3;color:#0d0d0d}.btn-outline{background:#fff;color:#0d0d0d;border-color:rgba(13,13,13,.15)}.btn-ghost{background:transparent;color:#0d0d0d}.btn-outline.btn-tone-secondary,.btn-ghost.btn-tone-secondary{color:#5d5d5d}\n.slider{position:relative;height:24px;width:100%;border-radius:9999px;background:rgba(0,0,0,.04)}.slider-marks{position:relative;height:18px;margin-top:2px;font-size:12px;line-height:18px;color:#5d5d5d}.slider-marks span{position:absolute;top:0;white-space:nowrap}.slider-thumb{position:absolute;top:2px;width:20px;height:20px;box-sizing:border-box;border-radius:50%;background:#fff;border:1px solid rgba(0,0,0,.1);box-shadow:0 1px 2px rgba(0,0,0,.12)}\n.seg{display:inline-flex;gap:2px;padding:2px 0}.seg-block{display:flex;width:100%}.seg-block .seg-opt{flex:1;text-align:center}.seg-opt{padding:6px 16px;border-radius:9999px;font-size:14px;line-height:20px;font-weight:500;color:#5d5d5d;white-space:nowrap}.seg-opt.on{background:#f3f3f3;color:#0d0d0d}\n.select{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 10px;border:1px solid rgba(13,13,13,.15);border-radius:8px;font-size:14px;background:#fff;white-space:nowrap}\n.codeblk{margin:0;padding:10px 12px;background:#f9f9f9;border-radius:10px;overflow:hidden;white-space:pre-wrap;font:13px/1.5 ui-monospace,Consolas,monospace}.codeblk code{background:none;padding:0;font-size:inherit}\n.math{font-family:\"Cambria Math\",\"Times New Roman\",serif;font-style:italic}.math-block{display:block;text-align:center}\ncode{font-family:ui-monospace,Consolas,monospace;background:#f3f3f3;border-radius:4px;padding:0 4px;font-size:.9em}.link{color:#2964aa;text-decoration:underline}.cite{display:inline-flex;margin-left:4px;padding:0 8px;border-radius:9999px;background:#f3f3f3;color:#5d5d5d;font-size:12px;line-height:20px;white-space:nowrap}\n.input{display:flex;align-items:center;min-height:36px;width:100%;padding:6px 12px;border:1px solid rgba(13,13,13,.15);border-radius:10px;background:#fff;color:#8f8f8f;font-size:14px;line-height:20px}.input-area{min-height:80px;align-items:flex-start}\n.img-real{flex:none;display:block;object-fit:cover;border-radius:8px}.img-whole{max-width:100%;height:auto}.img-row{display:flex;flex-wrap:wrap;gap:8px}.img-ph{flex:none;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;overflow:hidden;background:#f3f3f3;text-align:center}.img-alt{font-size:11px;line-height:14px;max-height:42px;overflow:hidden;padding:0 6px}\n.widget,.img{border:1px dashed #c9c9c9;border-radius:10px;padding:10px 12px;color:#5d5d5d;font-size:13px}`;\n  const RADIUS = {none:'0', xs:'4px', sm:'6px', md:'8px', lg:'10px', xl:'16px', '2xl':'20px', full:'9999px'};\n  const BACKGROUND = {surface:'#fff', 'surface-primary':'#fff', 'surface-secondary':'#f9f9f9', 'surface-tertiary':'#f3f3f3', 'surface-elevated':'#fff', success:'#def3e5', danger:'#fff0f0', warning:'#fdf5f1', info:'#e8f1fe'};\n  const JUSTIFY = {start:'flex-start', end:'flex-end', center:'center', between:'space-between', around:'space-around', evenly:'space-evenly'};\n  const ALIGN = {start:'flex-start', end:'flex-end', center:'center', stretch:'stretch', baseline:'baseline'};\n  const safeCss = value => typeof value === 'string' && /^[\\w#.,()%\\s/+-]+$/.test(value) ? value : null;\n  const cssLength = value => typeof value === 'number' ? `${value * 4}px` : /^[\\d.]+(px|%|rem|em)?$/.test(String(value)) ? String(value) : null;\n  function boxStyle(p) {\n    const s = [], length = v => typeof v === 'number' ? `${v * 4}px` : safeCss(v);\n    for (const [prop, css] of [['maxWidth','max-width'],['width','width'],['minWidth','min-width'],['height','height'],['maxHeight','max-height'],['minHeight','min-height']]) {const v = p[prop] != null && (typeof p[prop] === 'number' ? `${p[prop]}px` : safeCss(p[prop]));if (v) s.push(`${css}:${v}`);}\n    // size=\"10px\" is a square (GPT-6.2 draws legend dots this way). Only a length counts: a\n    // card's size=\"md\" is its padding preset.\n    if (p.size != null && p.width == null && p.height == null) {const v = typeof p.size === 'number' ? `${p.size}px` : /^\\d+(\\.\\d+)?(px|rem|em)$/.test(String(p.size)) ? String(p.size) : null;if (v) s.push(`width:${v};height:${v};flex:none`);}\n    if (p.gap != null && length(p.gap)) s.push(`gap:${length(p.gap)}`);\n    if (typeof p.padding === 'number' || typeof p.padding === 'string') {const v = length(p.padding);if (v) s.push(`padding:${v}`);}\n    else if (p.padding && typeof p.padding === 'object') s.push(`padding:${(p.padding.y ?? p.padding.top ?? 0) * 4}px ${(p.padding.x ?? p.padding.right ?? 0) * 4}px`);\n    if (p.radius != null) {const v = RADIUS[p.radius] ?? (p.radius === true ? RADIUS.md : cssLength(p.radius));if (v) s.push(`border-radius:${v}`);}\n    if (p.border) s.push('border:1px solid rgba(13,13,13,.1)');\n    if (p.background != null) {const v = BACKGROUND[p.background] ?? safeCss(p.background);if (v) s.push(`background:${v}`);}\n    if (p.align && ALIGN[p.align]) s.push(`align-items:${ALIGN[p.align]}`);\n    if (p.justify && JUSTIFY[p.justify]) s.push(`justify-content:${JUSTIFY[p.justify]}`);\n    if (p.clip) s.push('overflow:hidden');\n    if (p.wrap) s.push('flex-wrap:wrap');\n    if (p.flex != null) {const n = Number(p.flex);if (Number.isFinite(n)) s.push(`flex:${n} 1 0%;min-width:0`);}\n    if (typeof p.columns === 'number') s.push(`grid-template-columns:repeat(${Math.max(1, Math.min(12, Math.round(p.columns)))},minmax(0,1fr))`);\n    if (p.textAlign && ['left','right','center','start','end'].includes(p.textAlign)) s.push(`text-align:${p.textAlign}`);\n    // A flow item spans columns and may keep a ratio (\"2:1\").\n    if (Number.isInteger(p.span) && p.span > 1) s.push(`grid-column:span ${Math.min(12, p.span)}`);\n    if (/^\\d+(\\.\\d+)?[:/]\\d+(\\.\\d+)?$/.test(String(p.aspectRatio ?? ''))) s.push(`aspect-ratio:${String(p.aspectRatio).replace(':', '/')}`);\n    return s.length ? ` style=\"${s.join(';')}\"` : '';\n  }\n  const textClasses = (p, base) => {\n    const c = [base];\n    if (p.size) c.push(`${base === 'title' ? 'ts' : 'fs'}-${String(p.size).replace(/[^\\w-]/g, '')}`);\n    if (p.weight) c.push(`fw-${String(p.weight).replace(/[^\\w-]/g, '')}`);\n    const color = p.color ?? (p.secondary ? 'secondary' : p.success ? 'success' : p.danger ? 'danger' : null);\n    if (color && /^[a-z-]+$/.test(color)) c.push(`c-${color}`);\n    if (p.tabularNums) c.push('tnum');\n    return c.filter(Boolean).join(' ');\n  };\n  const textStyle = p => {const s = [];if (p.color && !/^[a-z-]+$/.test(p.color) && safeCss(p.color)) s.push(`color:${p.color}`);if (p.textAlign && ['left','right','center','start','end'].includes(p.textAlign)) s.push(`text-align:${p.textAlign}`);if (p.preserveWhitespace) s.push('white-space:pre-wrap');if (p.lineThrough) s.push('text-decoration:line-through');return s.length ? ` style=\"${s.join(';')}\"` : '';};\n  // Common LaTeX as readable text with sup/sub, so card images show formulas, not source.\n  const TEX = {alpha:'α', beta:'β', gamma:'γ', delta:'δ', epsilon:'ε', varepsilon:'ε', eta:'η', theta:'θ', lambda:'λ', mu:'μ', pi:'π', rho:'ρ', sigma:'σ', tau:'τ', phi:'φ', varphi:'φ', omega:'ω', Delta:'Δ', Sigma:'Σ', Omega:'Ω', Pi:'Π', Phi:'Φ',\n    cdot:'·', times:'×', div:'÷', pm:'±', mp:'∓', le:'≤', leq:'≤', ge:'≥', geq:'≥', neq:'≠', ne:'≠', approx:'≈', equiv:'≡', propto:'∝', infty:'∞', to:'→', rightarrow:'→', leftarrow:'←', Rightarrow:'⇒', sum:'∑', prod:'∏', int:'∫', partial:'∂', nabla:'∇', circ:'°', degree:'°', ldots:'…', cdots:'⋯', dots:'…', quad:' ', qquad:'  ', ',':' ', ';':' ', ':':' ', ' ':' ', '%':'%', '{':'{', '}':'}', '\\\\':' ', '_':'_', '$':'$'};\n  const TEX_TEXT = new Set(['mathrm','text','mathbf','mathit','mathsf','textbf','textit','operatorname','boldsymbol']);\n  const TEX_DROP = new Set(['left','right','big','Big','bigl','bigr','Bigl','Bigr','displaystyle','textstyle']);\n  function texHtml(source) {\n    const s = String(source);let i = 0;\n    const command = () => {\n      i++;const name = /[a-zA-Z]/.test(s[i] || '') ? s.slice(i).match(/^[a-zA-Z]+/)[0] : s[i] || '';i += name.length;\n      if (['frac','dfrac','tfrac'].includes(name)) {const a = arg(), b = arg();return `<sup>${a}</sup>⁄<sub>${b}</sub>`;}\n      if (name === 'sqrt') return `√(${arg()})`;\n      if (TEX_TEXT.has(name)) return arg();\n      if (TEX_DROP.has(name)) return '';\n      return escapeHtml(TEX[name] ?? name);\n    };\n    const arg = () => {\n      while (s[i] === ' ') i++;\n      if (s[i] === '{') {i++;const out = seq(true);i++;return out;}\n      if (s[i] === '\\\\') return command();\n      return i < s.length ? escapeHtml(s[i++]) : '';\n    };\n    const seq = nested => {\n      let out = '';\n      while (i < s.length && !(nested && s[i] === '}')) {\n        const ch = s[i];\n        if (ch === '\\\\') out += command();\n        else if (ch === '^' || ch === '_') {i++;const g = arg();out += ch === '^' ? `<sup>${g}</sup>` : `<sub>${g}</sub>`;}\n        else if (ch === '{') {i++;out += seq(true);i++;}\n        else {out += escapeHtml(ch);i++;}\n      }\n      return out;\n    };\n    return seq(false);\n  }\n  const ICONS = {coffee:'☕', clock:'◷', 'trending-up':'↗', 'trending-down':'↘', 'chart-line':'↗', 'line-chart':'↗', 'chart-bar':'▥', 'bar-chart':'▥', 'bar-chart-2':'▥', 'chart-pie':'◔', 'pie-chart':'◔', file:'▤', 'file-text':'▤', 'file-spreadsheet':'▦', 'file-code':'▤', download:'⤓', upload:'⤒', 'external-link':'↗', link:'⛓', search:'⌕', settings:'⚙', calendar:'▦', 'map-pin':'⌖', heart:'♥', flame:'♨', droplet:'◖', thermometer:'🌡', 'lightbulb':'✦', sparkles:'✦', target:'◎', flag:'⚑', bookmark:'⚑', book:'▯', 'graduation-cap':'🎓', user:'◯', users:'◯◯', mail:'✉', phone:'✆', lock:'⚿', 'shield':'⛨', 'shield-check':'⛨', 'help-circle':'?', 'circle-help':'?', 'alert-octagon':'!', 'circle-alert':'!', 'triangle-alert':'⚠', 'chevron-right':'›', 'chevron-left':'‹', 'chevron-down':'⌄', 'chevron-up':'⌃', play:'▶', pause:'❚❚', square:'□', circle:'○', moon:'☾', cloud:'☁', 'cloud-rain':'☂', leaf:'❦', home:'⌂', timer:'◷', hourglass:'⧗', activity:'∿', percent:'%', hash:'#', calculator:'▦',\n    'arrow-up-right':'↗', 'arrow-down-right':'↘', trash:'🗑', 'trash-2':'🗑', eraser:'⌫', brush:'🖌', pencil:'✎', palette:'🎨', image:'🖼', video:'▶', music:'♪', copy:'⧉', edit:'✎', 'circle-dot':'◉', 'dot':'•',\n    'rotate-ccw':'↺', 'refresh-cw':'↻', check:'✓', 'check-circle':'✓', 'circle-check':'✓', x:'✕', 'x-circle':'✕', 'circle-x':'✕', 'alert-triangle':'⚠', 'alert-circle':'!', info:'ⓘ', 'arrow-right':'→', 'arrow-left':'←', 'arrow-up':'↑', 'arrow-down':'↓', plus:'+', minus:'−', star:'★', sun:'☀', zap:'⚡', battery:'▭', clock:'◷'};\n  // ICONS:BEGIN generated by scripts/build-icons.cjs from lucide-static 1.48.0 (ISC, see THIRD_PARTY_NOTICES.md)\n  const ICON_SVG = {\"activity\":\"<path d=\\\"M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2\\\"/>\",\"alert-circle\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><line x1=\\\"12\\\" x2=\\\"12\\\" y1=\\\"8\\\" y2=\\\"12\\\"/><line x1=\\\"12\\\" x2=\\\"12.01\\\" y1=\\\"16\\\" y2=\\\"16\\\"/>\",\"alert-octagon\":\"<path d=\\\"M12 16h.01\\\"/><path d=\\\"M12 8v4\\\"/><path d=\\\"M15.312 2a2 2 0 0 1 1.414.586l4.688 4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688a2 2 0 0 1-1.414-.586l-4.688-4.688A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2z\\\"/>\",\"alert-triangle\":\"<path d=\\\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\\\"/><path d=\\\"M12 9v4\\\"/><path d=\\\"M12 17h.01\\\"/>\",\"archive\":\"<rect width=\\\"20\\\" height=\\\"5\\\" x=\\\"2\\\" y=\\\"3\\\" rx=\\\"1\\\"/><path d=\\\"M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8\\\"/><path d=\\\"M10 12h4\\\"/>\",\"arrow-down\":\"<path d=\\\"M12 5v14\\\"/><path d=\\\"m19 12-7 7-7-7\\\"/>\",\"arrow-down-left\":\"<path d=\\\"M17 7 7 17\\\"/><path d=\\\"M17 17H7V7\\\"/>\",\"arrow-down-right\":\"<path d=\\\"m7 7 10 10\\\"/><path d=\\\"M17 7v10H7\\\"/>\",\"arrow-left\":\"<path d=\\\"m12 19-7-7 7-7\\\"/><path d=\\\"M19 12H5\\\"/>\",\"arrow-right\":\"<path d=\\\"M5 12h14\\\"/><path d=\\\"m12 5 7 7-7 7\\\"/>\",\"arrow-up\":\"<path d=\\\"m5 12 7-7 7 7\\\"/><path d=\\\"M12 19V5\\\"/>\",\"arrow-up-left\":\"<path d=\\\"M7 17V7h10\\\"/><path d=\\\"M17 17 7 7\\\"/>\",\"arrow-up-right\":\"<path d=\\\"M7 7h10v10\\\"/><path d=\\\"M7 17 17 7\\\"/>\",\"atom\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"1\\\"/><path d=\\\"M20.2 20.2c2.04-2.03.02-7.36-4.5-11.9-4.54-4.52-9.87-6.54-11.9-4.5-2.04 2.03-.02 7.36 4.5 11.9 4.54 4.52 9.87 6.54 11.9 4.5Z\\\"/><path d=\\\"M15.7 15.7c4.52-4.54 6.54-9.87 4.5-11.9-2.03-2.04-7.36-.02-11.9 4.5-4.52 4.54-6.54 9.87-4.5 11.9 2.03 2.04 7.36.02 11.9-4.5Z\\\"/>\",\"award\":\"<path d=\\\"m15.477 12.89 1.515 8.526a.5.5 0 0 1-.81.47l-3.58-2.687a1 1 0 0 0-1.197 0l-3.586 2.686a.5.5 0 0 1-.81-.469l1.514-8.526\\\"/><circle cx=\\\"12\\\" cy=\\\"8\\\" r=\\\"6\\\"/>\",\"badge-check\":\"<path d=\\\"M3.85 8.62a4 4 0 0 1 4.78-4.77 4 4 0 0 1 6.74 0 4 4 0 0 1 4.78 4.78 4 4 0 0 1 0 6.74 4 4 0 0 1-4.77 4.78 4 4 0 0 1-6.75 0 4 4 0 0 1-4.78-4.77 4 4 0 0 1 0-6.76Z\\\"/><path d=\\\"m16 9-5.5 5.5L8 12\\\"/>\",\"bar-chart\":\"<path d=\\\"M5 21v-6\\\"/><path d=\\\"M12 21V9\\\"/><path d=\\\"M19 21V3\\\"/>\",\"bar-chart-2\":\"<path d=\\\"M5 21v-6\\\"/><path d=\\\"M12 21V3\\\"/><path d=\\\"M19 21V9\\\"/>\",\"bar-chart-3\":\"<path d=\\\"M3 3v16a2 2 0 0 0 2 2h16\\\"/><path d=\\\"M18 17V9\\\"/><path d=\\\"M13 17V5\\\"/><path d=\\\"M8 17v-3\\\"/>\",\"battery\":\"<path d=\\\"M 22 14 L 22 10\\\"/><rect x=\\\"2\\\" y=\\\"6\\\" width=\\\"16\\\" height=\\\"12\\\" rx=\\\"2\\\"/>\",\"bell\":\"<path d=\\\"M10.268 21a2 2 0 0 0 3.464 0\\\"/><path d=\\\"M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326\\\"/>\",\"book\":\"<path d=\\\"M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20\\\"/>\",\"book-open\":\"<path d=\\\"M12 5v16\\\"/><path d=\\\"M20.001 19A2 2 0 0022 17V5a2 2 0 00-1.999-2L16 3.002A5 5 0 0012 5a5 5 0 00-4-2H4a2 2 0 00-2 2v12a2 2 0 001.999 2H8a5 5 0 014 2 5 5 0 014-2z\\\"/>\",\"bookmark\":\"<path d=\\\"M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z\\\"/>\",\"box\":\"<path d=\\\"M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z\\\"/><path d=\\\"m3.3 7 8.7 5 8.7-5\\\"/><path d=\\\"M12 22V12\\\"/>\",\"brain\":\"<path d=\\\"M12 18V5\\\"/><path d=\\\"M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4\\\"/><path d=\\\"M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5\\\"/><path d=\\\"M17.997 5.125a4 4 0 0 1 2.526 5.77\\\"/><path d=\\\"M18 18a4 4 0 0 0 2-7.464\\\"/><path d=\\\"M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517\\\"/><path d=\\\"M6 18a4 4 0 0 1-2-7.464\\\"/><path d=\\\"M6.003 5.125a4 4 0 0 0-2.526 5.77\\\"/>\",\"brush\":\"<path d=\\\"m11 10 3 3\\\"/><path d=\\\"M6.5 21A3.5 3.5 0 1 0 3 17.5a2.62 2.62 0 0 1-.708 1.792A1 1 0 0 0 3 21z\\\"/><path d=\\\"M9.969 17.031 21.378 5.624a1 1 0 0 0-3.002-3.002L6.967 14.031\\\"/>\",\"building\":\"<path d=\\\"M12 10h.01\\\"/><path d=\\\"M12 14h.01\\\"/><path d=\\\"M12 6h.01\\\"/><path d=\\\"M16 10h.01\\\"/><path d=\\\"M16 14h.01\\\"/><path d=\\\"M16 6h.01\\\"/><path d=\\\"M8 10h.01\\\"/><path d=\\\"M8 14h.01\\\"/><path d=\\\"M8 6h.01\\\"/><path d=\\\"M9 22v-3a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3\\\"/><rect x=\\\"4\\\" y=\\\"2\\\" width=\\\"16\\\" height=\\\"20\\\" rx=\\\"2\\\"/>\",\"building-2\":\"<path d=\\\"M10 12h4\\\"/><path d=\\\"M10 8h4\\\"/><path d=\\\"M14 21v-3a2 2 0 0 0-4 0v3\\\"/><path d=\\\"M6 10H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-2\\\"/><path d=\\\"M6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16\\\"/>\",\"calculator\":\"<rect width=\\\"16\\\" height=\\\"20\\\" x=\\\"4\\\" y=\\\"2\\\" rx=\\\"2\\\"/><line x1=\\\"8\\\" x2=\\\"16\\\" y1=\\\"6\\\" y2=\\\"6\\\"/><line x1=\\\"16\\\" x2=\\\"16\\\" y1=\\\"14\\\" y2=\\\"18\\\"/><path d=\\\"M16 10h.01\\\"/><path d=\\\"M12 10h.01\\\"/><path d=\\\"M8 10h.01\\\"/><path d=\\\"M12 14h.01\\\"/><path d=\\\"M8 14h.01\\\"/><path d=\\\"M12 18h.01\\\"/><path d=\\\"M8 18h.01\\\"/>\",\"calendar\":\"<path d=\\\"M8 2v3\\\"/><path d=\\\"M16 2v3\\\"/><rect x=\\\"3\\\" y=\\\"3\\\" width=\\\"18\\\" height=\\\"18\\\" rx=\\\"2\\\"/><path d=\\\"M3 9h18\\\"/>\",\"calendar-days\":\"<path d=\\\"M8 2v3\\\"/><path d=\\\"M16 2v3\\\"/><rect x=\\\"3\\\" y=\\\"3\\\" width=\\\"18\\\" height=\\\"18\\\" rx=\\\"2\\\"/><path d=\\\"M3 9h18\\\"/><path d=\\\"M8 13h.01\\\"/><path d=\\\"M12 13h.01\\\"/><path d=\\\"M16 13h.01\\\"/><path d=\\\"M8 17h.01\\\"/><path d=\\\"M12 17h.01\\\"/><path d=\\\"M16 17h.01\\\"/>\",\"camera\":\"<path d=\\\"M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z\\\"/><circle cx=\\\"12\\\" cy=\\\"13\\\" r=\\\"3\\\"/>\",\"car\":\"<path d=\\\"M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2\\\"/><circle cx=\\\"7\\\" cy=\\\"17\\\" r=\\\"2\\\"/><path d=\\\"M9 17h6\\\"/><circle cx=\\\"17\\\" cy=\\\"17\\\" r=\\\"2\\\"/>\",\"chart-bar\":\"<path d=\\\"M3 3v16a2 2 0 0 0 2 2h16\\\"/><path d=\\\"M7 16h8\\\"/><path d=\\\"M7 11h12\\\"/><path d=\\\"M7 6h3\\\"/>\",\"chart-column-increasing\":\"<path d=\\\"M13 17V9\\\"/><path d=\\\"M18 17V5\\\"/><path d=\\\"M3 3v16a2 2 0 0 0 2 2h16\\\"/><path d=\\\"M8 17v-3\\\"/>\",\"chart-line\":\"<path d=\\\"M3 3v16a2 2 0 0 0 2 2h16\\\"/><path d=\\\"m19 9-5 5-4-4-3 3\\\"/>\",\"chart-no-axes-column-increasing\":\"<path d=\\\"M5 21v-6\\\"/><path d=\\\"M12 21V9\\\"/><path d=\\\"M19 21V3\\\"/>\",\"chart-pie\":\"<path d=\\\"M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z\\\"/><path d=\\\"M21.21 15.89A10 10 0 1 1 8 2.83\\\"/>\",\"check\":\"<path d=\\\"M20 6 9 17l-5-5\\\"/>\",\"check-circle\":\"<path d=\\\"M21.801 10A10 10 0 1 1 17 3.335\\\"/><path d=\\\"m9 11 3 3L22 4\\\"/>\",\"check-circle-2\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"m16 9-5.5 5.5L8 12\\\"/>\",\"check-square\":\"<path d=\\\"M21 10.656V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12.344\\\"/><path d=\\\"m9 11 3 3L22 4\\\"/>\",\"chevron-down\":\"<path d=\\\"m6 9 6 6 6-6\\\"/>\",\"chevron-left\":\"<path d=\\\"m15 18-6-6 6-6\\\"/>\",\"chevron-right\":\"<path d=\\\"m9 18 6-6-6-6\\\"/>\",\"chevron-up\":\"<path d=\\\"m18 15-6-6-6 6\\\"/>\",\"chevrons-up-down\":\"<path d=\\\"m7 15 5 5 5-5\\\"/><path d=\\\"m7 9 5-5 5 5\\\"/>\",\"circle\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/>\",\"circle-alert\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><line x1=\\\"12\\\" x2=\\\"12\\\" y1=\\\"8\\\" y2=\\\"12\\\"/><line x1=\\\"12\\\" x2=\\\"12.01\\\" y1=\\\"16\\\" y2=\\\"16\\\"/>\",\"circle-check\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"m16 9-5.5 5.5L8 12\\\"/>\",\"circle-dot\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"1\\\"/><circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/>\",\"circle-help\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3\\\"/><path d=\\\"M12 17h.01\\\"/>\",\"circle-x\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"m15 9-6 6\\\"/><path d=\\\"m9 9 6 6\\\"/>\",\"clipboard\":\"<rect width=\\\"8\\\" height=\\\"4\\\" x=\\\"8\\\" y=\\\"2\\\" rx=\\\"1\\\" ry=\\\"1\\\"/><path d=\\\"M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2\\\"/>\",\"clock\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"M12 6v6l4 2\\\"/>\",\"cloud\":\"<path d=\\\"M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z\\\"/>\",\"cloud-rain\":\"<path d=\\\"M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242\\\"/><path d=\\\"M16 14v6\\\"/><path d=\\\"M8 14v6\\\"/><path d=\\\"M12 16v6\\\"/>\",\"code\":\"<path d=\\\"m16 18 6-6-6-6\\\"/><path d=\\\"m8 6-6 6 6 6\\\"/>\",\"coffee\":\"<path d=\\\"M10 2v2\\\"/><path d=\\\"M14 2v2\\\"/><path d=\\\"M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1\\\"/><path d=\\\"M6 2v2\\\"/>\",\"compass\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z\\\"/>\",\"copy\":\"<rect width=\\\"14\\\" height=\\\"14\\\" x=\\\"8\\\" y=\\\"8\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><path d=\\\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\\\"/>\",\"cpu\":\"<path d=\\\"M12 20v2\\\"/><path d=\\\"M12 2v2\\\"/><path d=\\\"M17 20v2\\\"/><path d=\\\"M17 2v2\\\"/><path d=\\\"M2 12h2\\\"/><path d=\\\"M2 17h2\\\"/><path d=\\\"M2 7h2\\\"/><path d=\\\"M20 12h2\\\"/><path d=\\\"M20 17h2\\\"/><path d=\\\"M20 7h2\\\"/><path d=\\\"M7 20v2\\\"/><path d=\\\"M7 2v2\\\"/><rect x=\\\"4\\\" y=\\\"4\\\" width=\\\"16\\\" height=\\\"16\\\" rx=\\\"2\\\"/><rect x=\\\"8\\\" y=\\\"8\\\" width=\\\"8\\\" height=\\\"8\\\" rx=\\\"1\\\"/>\",\"credit-card\":\"<rect width=\\\"20\\\" height=\\\"14\\\" x=\\\"2\\\" y=\\\"5\\\" rx=\\\"2\\\"/><line x1=\\\"2\\\" x2=\\\"22\\\" y1=\\\"10\\\" y2=\\\"10\\\"/><path d=\\\"M6 14h2\\\"/>\",\"croissant\":\"<path d=\\\"M10.2 18H4.774a1.5 1.5 0 0 1-1.352-.97 11 11 0 0 1 .132-6.487\\\"/><path d=\\\"M18 10.2V4.774a1.5 1.5 0 0 0-.97-1.352 11 11 0 0 0-6.486.132\\\"/><path d=\\\"M18 5a4 3 0 0 1 4 3 2 2 0 0 1-2 2 10 10 0 0 0-5.139 1.42\\\"/><path d=\\\"M5 18a3 4 0 0 0 3 4 2 2 0 0 0 2-2 10 10 0 0 1 1.42-5.14\\\"/><path d=\\\"M8.709 2.554a10 10 0 0 0-6.155 6.155 1.5 1.5 0 0 0 .676 1.626l9.807 5.42a2 2 0 0 0 2.718-2.718l-5.42-9.807a1.5 1.5 0 0 0-1.626-.676\\\"/>\",\"database\":\"<ellipse cx=\\\"12\\\" cy=\\\"5\\\" rx=\\\"9\\\" ry=\\\"3\\\"/><path d=\\\"M3 5V19A9 3 0 0 0 21 19V5\\\"/><path d=\\\"M3 12A9 3 0 0 0 21 12\\\"/>\",\"dollar-sign\":\"<line x1=\\\"12\\\" x2=\\\"12\\\" y1=\\\"2\\\" y2=\\\"22\\\"/><path d=\\\"M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6\\\"/>\",\"dot\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"1\\\"/>\",\"download\":\"<path d=\\\"M12 15V3\\\"/><path d=\\\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\\\"/><path d=\\\"m7 10 5 5 5-5\\\"/>\",\"droplet\":\"<path d=\\\"M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z\\\"/>\",\"dumbbell\":\"<path d=\\\"M17.596 12.768a2 2 0 1 0 2.829-2.829l-1.768-1.767a2 2 0 0 0 2.828-2.829l-2.828-2.828a2 2 0 0 0-2.829 2.828l-1.767-1.768a2 2 0 1 0-2.829 2.829z\\\"/><path d=\\\"m2.5 21.5 1.4-1.4\\\"/><path d=\\\"m20.1 3.9 1.4-1.4\\\"/><path d=\\\"M5.343 21.485a2 2 0 1 0 2.829-2.828l1.767 1.768a2 2 0 1 0 2.829-2.829l-6.364-6.364a2 2 0 1 0-2.829 2.829l1.768 1.767a2 2 0 0 0-2.828 2.829z\\\"/><path d=\\\"m9.6 14.4 4.8-4.8\\\"/>\",\"edit\":\"<path d=\\\"M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7\\\"/><path d=\\\"M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z\\\"/>\",\"eraser\":\"<path d=\\\"M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21\\\"/><path d=\\\"m5.082 11.09 8.828 8.828\\\"/>\",\"external-link\":\"<path d=\\\"M15 3h6v6\\\"/><path d=\\\"M10 14 21 3\\\"/><path d=\\\"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\\\"/>\",\"eye\":\"<path d=\\\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\\\"/><circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"3\\\"/>\",\"eye-off\":\"<path d=\\\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49\\\"/><path d=\\\"M14.084 14.158a3 3 0 0 1-4.242-4.242\\\"/><path d=\\\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\\\"/><path d=\\\"m2 2 20 20\\\"/>\",\"factory\":\"<path d=\\\"M12 16h.01\\\"/><path d=\\\"M16 16h.01\\\"/><path d=\\\"M3 19a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5a.5.5 0 0 0-.769-.422l-4.462 2.844A.5.5 0 0 1 15 10.5v-2a.5.5 0 0 0-.769-.422L9.77 10.922A.5.5 0 0 1 9 10.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2z\\\"/><path d=\\\"M8 16h.01\\\"/>\",\"file\":\"<path d=\\\"M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z\\\"/><path d=\\\"M14 2v5a1 1 0 0 0 1 1h5\\\"/>\",\"file-code\":\"<path d=\\\"M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z\\\"/><path d=\\\"M14 2v5a1 1 0 0 0 1 1h5\\\"/><path d=\\\"M10 12.5 8 15l2 2.5\\\"/><path d=\\\"m14 12.5 2 2.5-2 2.5\\\"/>\",\"file-image\":\"<path d=\\\"M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z\\\"/><path d=\\\"M14 2v5a1 1 0 0 0 1 1h5\\\"/><circle cx=\\\"10\\\" cy=\\\"12\\\" r=\\\"2\\\"/><path d=\\\"m20 17-1.296-1.296a2.41 2.41 0 0 0-3.408 0L9 22\\\"/>\",\"file-spreadsheet\":\"<path d=\\\"M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z\\\"/><path d=\\\"M14 2v5a1 1 0 0 0 1 1h5\\\"/><path d=\\\"M8 13h2\\\"/><path d=\\\"M14 13h2\\\"/><path d=\\\"M8 17h2\\\"/><path d=\\\"M14 17h2\\\"/>\",\"file-text\":\"<path d=\\\"M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z\\\"/><path d=\\\"M14 2v5a1 1 0 0 0 1 1h5\\\"/><path d=\\\"M10 9H8\\\"/><path d=\\\"M16 13H8\\\"/><path d=\\\"M16 17H8\\\"/>\",\"filter\":\"<path d=\\\"M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14z\\\"/>\",\"flag\":\"<path d=\\\"M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528\\\"/>\",\"flame\":\"<path d=\\\"M12 3q1 4 4 6.5t3 5.5a1 1 0 0 1-14 0 5 5 0 0 1 1-3 1 1 0 0 0 5 0c0-2-1.5-3-1.5-5q0-2 2.5-4\\\"/>\",\"flask-conical\":\"<path d=\\\"M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2\\\"/><path d=\\\"M6.453 15h11.094\\\"/><path d=\\\"M8.5 2h7\\\"/>\",\"folder\":\"<path d=\\\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\\\"/>\",\"folder-closed\":\"<path d=\\\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\\\"/><path d=\\\"M2 10h20\\\"/>\",\"folder-open\":\"<path d=\\\"m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2\\\"/>\",\"function-square\":\"<rect width=\\\"18\\\" height=\\\"18\\\" x=\\\"3\\\" y=\\\"3\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><path d=\\\"M9 17c2 0 2.8-1 2.8-2.8V10c0-2 1-3.3 3.2-3\\\"/><path d=\\\"M9 11.2h5.7\\\"/>\",\"gift\":\"<path d=\\\"M12 7v14\\\"/><path d=\\\"M20 11v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8\\\"/><path d=\\\"M7.5 7a1 1 0 0 1 0-5A4.8 8 0 0 1 12 7a4.8 8 0 0 1 4.5-5 1 1 0 0 1 0 5\\\"/><rect x=\\\"3\\\" y=\\\"7\\\" width=\\\"18\\\" height=\\\"4\\\" rx=\\\"1\\\"/>\",\"git-branch\":\"<path d=\\\"M15 6a9 9 0 0 0-9 9V3\\\"/><circle cx=\\\"18\\\" cy=\\\"6\\\" r=\\\"3\\\"/><circle cx=\\\"6\\\" cy=\\\"18\\\" r=\\\"3\\\"/>\",\"globe\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20\\\"/><path d=\\\"M2 12h20\\\"/>\",\"graduation-cap\":\"<path d=\\\"M21.42 10.922a1 1 0 0 0-.019-1.838L12.83 5.18a2 2 0 0 0-1.66 0L2.6 9.08a1 1 0 0 0 0 1.832l8.57 3.908a2 2 0 0 0 1.66 0z\\\"/><path d=\\\"M22 10v6\\\"/><path d=\\\"M6 12.5V16a6 3 0 0 0 12 0v-3.5\\\"/>\",\"grid-3x3\":\"<rect width=\\\"18\\\" height=\\\"18\\\" x=\\\"3\\\" y=\\\"3\\\" rx=\\\"2\\\"/><path d=\\\"M3 9h18\\\"/><path d=\\\"M3 15h18\\\"/><path d=\\\"M9 3v18\\\"/><path d=\\\"M15 3v18\\\"/>\",\"hash\":\"<line x1=\\\"4\\\" x2=\\\"20\\\" y1=\\\"9\\\" y2=\\\"9\\\"/><line x1=\\\"4\\\" x2=\\\"20\\\" y1=\\\"15\\\" y2=\\\"15\\\"/><line x1=\\\"10\\\" x2=\\\"8\\\" y1=\\\"3\\\" y2=\\\"21\\\"/><line x1=\\\"16\\\" x2=\\\"14\\\" y1=\\\"3\\\" y2=\\\"21\\\"/>\",\"headphones\":\"<path d=\\\"M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3\\\"/>\",\"heart\":\"<path d=\\\"M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5\\\"/>\",\"help-circle\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3\\\"/><path d=\\\"M12 17h.01\\\"/>\",\"history\":\"<path d=\\\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\\\"/><path d=\\\"M3 3v5h5\\\"/><path d=\\\"M12 7v5l4 2\\\"/>\",\"home\":\"<path d=\\\"M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8\\\"/><path d=\\\"M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\\\"/>\",\"hourglass\":\"<path d=\\\"M5 22h14\\\"/><path d=\\\"M5 2h14\\\"/><path d=\\\"M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22\\\"/><path d=\\\"M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2\\\"/>\",\"house\":\"<path d=\\\"M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8\\\"/><path d=\\\"M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\\\"/>\",\"image\":\"<rect width=\\\"18\\\" height=\\\"18\\\" x=\\\"3\\\" y=\\\"3\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><circle cx=\\\"9\\\" cy=\\\"9\\\" r=\\\"2\\\"/><path d=\\\"m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21\\\"/>\",\"info\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"M12 16v-4\\\"/><path d=\\\"M12 8h.01\\\"/>\",\"key\":\"<path d=\\\"m2 21 9.6-9.6\\\"/><path d=\\\"m7.5 15.5 2.3 2.3a1 1 0 0 1 0 1.4l-2.1 2.1a1 1 0 0 1-1.4 0L4 19\\\"/><circle cx=\\\"15.5\\\" cy=\\\"7.5\\\" r=\\\"5.5\\\"/>\",\"laptop\":\"<path d=\\\"M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z\\\"/><path d=\\\"M20.054 15.987H3.946\\\"/>\",\"layers\":\"<path d=\\\"M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z\\\"/><path d=\\\"M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12\\\"/><path d=\\\"M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17\\\"/>\",\"layout-dashboard\":\"<rect width=\\\"7\\\" height=\\\"9\\\" x=\\\"3\\\" y=\\\"3\\\" rx=\\\"1\\\"/><rect width=\\\"7\\\" height=\\\"5\\\" x=\\\"14\\\" y=\\\"3\\\" rx=\\\"1\\\"/><rect width=\\\"7\\\" height=\\\"9\\\" x=\\\"14\\\" y=\\\"12\\\" rx=\\\"1\\\"/><rect width=\\\"7\\\" height=\\\"5\\\" x=\\\"3\\\" y=\\\"16\\\" rx=\\\"1\\\"/>\",\"layout-grid\":\"<rect width=\\\"7\\\" height=\\\"7\\\" x=\\\"3\\\" y=\\\"3\\\" rx=\\\"1\\\"/><rect width=\\\"7\\\" height=\\\"7\\\" x=\\\"14\\\" y=\\\"3\\\" rx=\\\"1\\\"/><rect width=\\\"7\\\" height=\\\"7\\\" x=\\\"14\\\" y=\\\"14\\\" rx=\\\"1\\\"/><rect width=\\\"7\\\" height=\\\"7\\\" x=\\\"3\\\" y=\\\"14\\\" rx=\\\"1\\\"/>\",\"leaf\":\"<path d=\\\"M11 20a10 10 0 0010-10 25.9 25.9 0 00-1.04-7.281 1 1 0 00-1.755-.325C15.833 5.5 13 5.5 9.8 6.1A7 7 0 0011 20\\\"/><path d=\\\"M2 21a5 5 0 012.911-4.544C7.613 15.212 8.351 15.24 11 13\\\"/>\",\"lightbulb\":\"<path d=\\\"M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5\\\"/><path d=\\\"M9 18h6\\\"/><path d=\\\"M10 22h4\\\"/>\",\"line-chart\":\"<path d=\\\"M3 3v16a2 2 0 0 0 2 2h16\\\"/><path d=\\\"m19 9-5 5-4-4-3 3\\\"/>\",\"link\":\"<path d=\\\"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71\\\"/><path d=\\\"M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71\\\"/>\",\"list\":\"<path d=\\\"M3 5h.01\\\"/><path d=\\\"M3 12h.01\\\"/><path d=\\\"M3 19h.01\\\"/><path d=\\\"M8 5h13\\\"/><path d=\\\"M8 12h13\\\"/><path d=\\\"M8 19h13\\\"/>\",\"list-checks\":\"<path d=\\\"M13 5h8\\\"/><path d=\\\"M13 12h8\\\"/><path d=\\\"M13 19h8\\\"/><path d=\\\"m3 17 2 2 4-4\\\"/><path d=\\\"m3 7 2 2 4-4\\\"/>\",\"list-filter\":\"<path d=\\\"M2 5h20\\\"/><path d=\\\"M6 12h12\\\"/><path d=\\\"M9 19h6\\\"/>\",\"list-ordered\":\"<path d=\\\"M11 5h10\\\"/><path d=\\\"M11 12h10\\\"/><path d=\\\"M11 19h10\\\"/><path d=\\\"M4 4h1v5\\\"/><path d=\\\"M4 9h2\\\"/><path d=\\\"M6.5 20H3.4c0-1 2.6-1.925 2.6-3.5a1.5 1.5 0 0 0-2.6-1.02\\\"/>\",\"loader\":\"<path d=\\\"M12 2v4\\\"/><path d=\\\"m16.2 7.8 2.9-2.9\\\"/><path d=\\\"M18 12h4\\\"/><path d=\\\"m16.2 16.2 2.9 2.9\\\"/><path d=\\\"M12 18v4\\\"/><path d=\\\"m4.9 19.1 2.9-2.9\\\"/><path d=\\\"M2 12h4\\\"/><path d=\\\"m4.9 4.9 2.9 2.9\\\"/>\",\"lock\":\"<rect width=\\\"18\\\" height=\\\"11\\\" x=\\\"3\\\" y=\\\"11\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><path d=\\\"M7 11V7a5 5 0 0 1 10 0v4\\\"/>\",\"mail\":\"<path d=\\\"m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7\\\"/><rect x=\\\"2\\\" y=\\\"4\\\" width=\\\"20\\\" height=\\\"16\\\" rx=\\\"2\\\"/>\",\"map\":\"<path d=\\\"M14.106 5.553a2 2 0 0 0 1.788 0l3.659-1.83A1 1 0 0 1 21 4.619v12.764a1 1 0 0 1-.553.894l-4.553 2.277a2 2 0 0 1-1.788 0l-4.212-2.106a2 2 0 0 0-1.788 0l-3.659 1.83A1 1 0 0 1 3 19.381V6.618a1 1 0 0 1 .553-.894l4.553-2.277a2 2 0 0 1 1.788 0z\\\"/><path d=\\\"M15 5.764v15\\\"/><path d=\\\"M9 3.236v15\\\"/>\",\"map-pin\":\"<path d=\\\"M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0\\\"/><circle cx=\\\"12\\\" cy=\\\"10\\\" r=\\\"3\\\"/>\",\"menu\":\"<path d=\\\"M4 5h16\\\"/><path d=\\\"M4 12h16\\\"/><path d=\\\"M4 19h16\\\"/>\",\"message-circle\":\"<path d=\\\"M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719\\\"/>\",\"message-square\":\"<path d=\\\"M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z\\\"/>\",\"mic\":\"<path d=\\\"M12 19v3\\\"/><path d=\\\"M19 10v2a7 7 0 0 1-14 0v-2\\\"/><rect x=\\\"9\\\" y=\\\"2\\\" width=\\\"6\\\" height=\\\"13\\\" rx=\\\"3\\\"/>\",\"microscope\":\"<path d=\\\"M6 18h8\\\"/><path d=\\\"M3 22h18\\\"/><path d=\\\"M14 22a7 7 0 1 0 0-14h-1\\\"/><path d=\\\"M9 14h2\\\"/><path d=\\\"M9 12a2 2 0 0 1-2-2V6h6v4a2 2 0 0 1-2 2Z\\\"/><path d=\\\"M12 6V3a1 1 0 0 0-1-1H9a1 1 0 0 0-1 1v3\\\"/>\",\"minus\":\"<path d=\\\"M5 12h14\\\"/>\",\"monitor\":\"<rect width=\\\"20\\\" height=\\\"14\\\" x=\\\"2\\\" y=\\\"3\\\" rx=\\\"2\\\"/><line x1=\\\"8\\\" x2=\\\"16\\\" y1=\\\"21\\\" y2=\\\"21\\\"/><line x1=\\\"12\\\" x2=\\\"12\\\" y1=\\\"17\\\" y2=\\\"21\\\"/>\",\"moon\":\"<path d=\\\"M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401\\\"/>\",\"more-horizontal\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"1\\\"/><circle cx=\\\"19\\\" cy=\\\"12\\\" r=\\\"1\\\"/><circle cx=\\\"5\\\" cy=\\\"12\\\" r=\\\"1\\\"/>\",\"more-vertical\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"1\\\"/><circle cx=\\\"12\\\" cy=\\\"5\\\" r=\\\"1\\\"/><circle cx=\\\"12\\\" cy=\\\"19\\\" r=\\\"1\\\"/>\",\"mountain\":\"<path d=\\\"m8 3 4 8 5-5 5 15H2L8 3z\\\"/>\",\"music\":\"<path d=\\\"M9 18V5l12-2v13\\\"/><circle cx=\\\"6\\\" cy=\\\"18\\\" r=\\\"3\\\"/><circle cx=\\\"18\\\" cy=\\\"16\\\" r=\\\"3\\\"/>\",\"navigation\":\"<polygon points=\\\"3 11 22 2 13 21 11 13 3 11\\\"/>\",\"package\":\"<path d=\\\"M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z\\\"/><path d=\\\"M12 22V12\\\"/><polyline points=\\\"3.29 7 12 12 20.71 7\\\"/><path d=\\\"m7.5 4.27 9 5.15\\\"/>\",\"palette\":\"<path d=\\\"M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z\\\"/><circle cx=\\\"13.5\\\" cy=\\\"6.5\\\" r=\\\".5\\\" fill=\\\"currentColor\\\"/><circle cx=\\\"17.5\\\" cy=\\\"10.5\\\" r=\\\".5\\\" fill=\\\"currentColor\\\"/><circle cx=\\\"6.5\\\" cy=\\\"12.5\\\" r=\\\".5\\\" fill=\\\"currentColor\\\"/><circle cx=\\\"8.5\\\" cy=\\\"7.5\\\" r=\\\".5\\\" fill=\\\"currentColor\\\"/>\",\"paperclip\":\"<path d=\\\"m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551\\\"/>\",\"pause\":\"<rect x=\\\"14\\\" y=\\\"3\\\" width=\\\"5\\\" height=\\\"18\\\" rx=\\\"1\\\"/><rect x=\\\"5\\\" y=\\\"3\\\" width=\\\"5\\\" height=\\\"18\\\" rx=\\\"1\\\"/>\",\"pencil\":\"<path d=\\\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\\\"/><path d=\\\"m15 5 4 4\\\"/>\",\"percent\":\"<line x1=\\\"19\\\" x2=\\\"5\\\" y1=\\\"5\\\" y2=\\\"19\\\"/><circle cx=\\\"6.5\\\" cy=\\\"6.5\\\" r=\\\"2.5\\\"/><circle cx=\\\"17.5\\\" cy=\\\"17.5\\\" r=\\\"2.5\\\"/>\",\"phone\":\"<path d=\\\"M13.832 16.568a1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 6.392 6.384\\\"/>\",\"pie-chart\":\"<path d=\\\"M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z\\\"/><path d=\\\"M21.21 15.89A10 10 0 1 1 8 2.83\\\"/>\",\"pill\":\"<path d=\\\"m10.5 20.5 10-10a4.95 4.95 0 1 0-7-7l-10 10a4.95 4.95 0 1 0 7 7Z\\\"/><path d=\\\"m8.5 8.5 7 7\\\"/>\",\"plane\":\"<path d=\\\"M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z\\\"/>\",\"play\":\"<path d=\\\"M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z\\\"/>\",\"plus\":\"<path d=\\\"M5 12h14\\\"/><path d=\\\"M12 5v14\\\"/>\",\"power\":\"<path d=\\\"M12 2v10\\\"/><path d=\\\"M18.4 6.6a9 9 0 1 1-12.77.04\\\"/>\",\"printer\":\"<path d=\\\"M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2\\\"/><path d=\\\"M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6\\\"/><rect x=\\\"6\\\" y=\\\"14\\\" width=\\\"12\\\" height=\\\"8\\\" rx=\\\"1\\\"/>\",\"puzzle\":\"<path d=\\\"M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z\\\"/>\",\"refresh-cw\":\"<path d=\\\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\\\"/><path d=\\\"M21 3v5h-5\\\"/><path d=\\\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\\\"/><path d=\\\"M8 16H3v5\\\"/>\",\"rotate-ccw\":\"<path d=\\\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\\\"/><path d=\\\"M3 3v5h5\\\"/>\",\"rotate-cw\":\"<path d=\\\"M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8\\\"/><path d=\\\"M21 3v5h-5\\\"/>\",\"ruler\":\"<path d=\\\"M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.41 2.41 0 0 1 0-3.4l2.6-2.6a2.41 2.41 0 0 1 3.4 0Z\\\"/><path d=\\\"m14.5 12.5 2-2\\\"/><path d=\\\"m11.5 9.5 2-2\\\"/><path d=\\\"m8.5 6.5 2-2\\\"/><path d=\\\"m17.5 15.5 2-2\\\"/>\",\"save\":\"<path d=\\\"M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z\\\"/><path d=\\\"M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7\\\"/><path d=\\\"M7 3v4a1 1 0 0 0 1 1h7\\\"/>\",\"scale\":\"<path d=\\\"M12 3v18\\\"/><path d=\\\"m19 8 3 8a5 5 0 0 1-6 0zV7\\\"/><path d=\\\"M3 7h1a17 17 0 0 0 8-2 17 17 0 0 0 8 2h1\\\"/><path d=\\\"m5 8 3 8a5 5 0 0 1-6 0zV7\\\"/><path d=\\\"M7 21h10\\\"/>\",\"school\":\"<path d=\\\"M14 21v-3a2 2 0 0 0-4 0v3\\\"/><path d=\\\"M18 4.933V21\\\"/><path d=\\\"m4 6 7.106-3.79a2 2 0 0 1 1.788 0L20 6\\\"/><path d=\\\"m6 11-3.52 2.147a1 1 0 0 0-.48.854V19a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5a1 1 0 0 0-.48-.853L18 11\\\"/><path d=\\\"M6 4.933V21\\\"/><circle cx=\\\"12\\\" cy=\\\"9\\\" r=\\\"2\\\"/>\",\"scissors\":\"<circle cx=\\\"6\\\" cy=\\\"6\\\" r=\\\"3\\\"/><path d=\\\"M8.12 8.12 12 12\\\"/><path d=\\\"M20 4 8.12 15.88\\\"/><circle cx=\\\"6\\\" cy=\\\"18\\\" r=\\\"3\\\"/><path d=\\\"M14.8 14.8 20 20\\\"/>\",\"search\":\"<path d=\\\"m21 21-4.34-4.34\\\"/><circle cx=\\\"11\\\" cy=\\\"11\\\" r=\\\"8\\\"/>\",\"send\":\"<path d=\\\"M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z\\\"/><path d=\\\"m21.854 2.147-10.94 10.939\\\"/>\",\"server\":\"<rect width=\\\"20\\\" height=\\\"8\\\" x=\\\"2\\\" y=\\\"2\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><rect width=\\\"20\\\" height=\\\"8\\\" x=\\\"2\\\" y=\\\"14\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><line x1=\\\"6\\\" x2=\\\"6.01\\\" y1=\\\"6\\\" y2=\\\"6\\\"/><line x1=\\\"6\\\" x2=\\\"6.01\\\" y1=\\\"18\\\" y2=\\\"18\\\"/>\",\"settings\":\"<path d=\\\"M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915\\\"/><circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"3\\\"/>\",\"share\":\"<path d=\\\"M12 2v13\\\"/><path d=\\\"m16 6-4-4-4 4\\\"/><path d=\\\"M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8\\\"/>\",\"share-2\":\"<circle cx=\\\"18\\\" cy=\\\"5\\\" r=\\\"3\\\"/><circle cx=\\\"6\\\" cy=\\\"12\\\" r=\\\"3\\\"/><circle cx=\\\"18\\\" cy=\\\"19\\\" r=\\\"3\\\"/><line x1=\\\"8.59\\\" x2=\\\"15.42\\\" y1=\\\"13.51\\\" y2=\\\"17.49\\\"/><line x1=\\\"15.41\\\" x2=\\\"8.59\\\" y1=\\\"6.51\\\" y2=\\\"10.49\\\"/>\",\"sheet\":\"<rect width=\\\"18\\\" height=\\\"18\\\" x=\\\"3\\\" y=\\\"3\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><line x1=\\\"3\\\" x2=\\\"21\\\" y1=\\\"9\\\" y2=\\\"9\\\"/><line x1=\\\"3\\\" x2=\\\"21\\\" y1=\\\"15\\\" y2=\\\"15\\\"/><line x1=\\\"9\\\" x2=\\\"9\\\" y1=\\\"9\\\" y2=\\\"21\\\"/><line x1=\\\"15\\\" x2=\\\"15\\\" y1=\\\"9\\\" y2=\\\"21\\\"/>\",\"shield\":\"<path d=\\\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\\\"/>\",\"shield-check\":\"<path d=\\\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\\\"/><path d=\\\"m9 12 2 2 4-4\\\"/>\",\"shopping-cart\":\"<path d=\\\"m2.05 2.05 1.099-.028a1 1 0 0 1 1.008.815l2.69 14.347A1 1 0 0 0 7.83 18H18\\\"/><path d=\\\"M4.563 5h16.435a1 1 0 0 1 .981 1.204l-1.026 6.226A2 2 0 0 1 18.962 14H6.25\\\"/><circle cx=\\\"18\\\" cy=\\\"20\\\" r=\\\"2\\\"/><circle cx=\\\"8\\\" cy=\\\"20\\\" r=\\\"2\\\"/>\",\"sigma\":\"<path d=\\\"M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2\\\"/>\",\"sliders-horizontal\":\"<path d=\\\"M10 5H3\\\"/><path d=\\\"M12 19H3\\\"/><path d=\\\"M14 3v4\\\"/><path d=\\\"M16 17v4\\\"/><path d=\\\"M21 12h-9\\\"/><path d=\\\"M21 19h-5\\\"/><path d=\\\"M21 5h-7\\\"/><path d=\\\"M8 10v4\\\"/><path d=\\\"M8 12H3\\\"/>\",\"smartphone\":\"<rect width=\\\"14\\\" height=\\\"20\\\" x=\\\"5\\\" y=\\\"2\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><path d=\\\"M12 18h.01\\\"/>\",\"snowflake\":\"<path d=\\\"m10 20-1.25-2.5L6 18\\\"/><path d=\\\"M10 4 8.75 6.5 6 6\\\"/><path d=\\\"m14 20 1.25-2.5L18 18\\\"/><path d=\\\"m14 4 1.25 2.5L18 6\\\"/><path d=\\\"m17 21-3-6h-4\\\"/><path d=\\\"m17 3-3 6 1.5 3\\\"/><path d=\\\"M2 12h6.5L10 9\\\"/><path d=\\\"m20 10-1.5 2 1.5 2\\\"/><path d=\\\"M22 12h-6.5L14 15\\\"/><path d=\\\"m4 10 1.5 2L4 14\\\"/><path d=\\\"m7 21 3-6-1.5-3\\\"/><path d=\\\"m7 3 3 6h4\\\"/>\",\"sparkles\":\"<path d=\\\"M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z\\\"/><path d=\\\"M20 2v4\\\"/><path d=\\\"M22 4h-4\\\"/><circle cx=\\\"4\\\" cy=\\\"20\\\" r=\\\"2\\\"/>\",\"square\":\"<rect width=\\\"18\\\" height=\\\"18\\\" x=\\\"3\\\" y=\\\"3\\\" rx=\\\"2\\\"/>\",\"star\":\"<path d=\\\"M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z\\\"/>\",\"stethoscope\":\"<path d=\\\"M11 2v2\\\"/><path d=\\\"M5 2v2\\\"/><path d=\\\"M5 3H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1\\\"/><path d=\\\"M8 15a6 6 0 0 0 12 0v-3\\\"/><circle cx=\\\"20\\\" cy=\\\"10\\\" r=\\\"2\\\"/>\",\"store\":\"<path d=\\\"M15 21v-5a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v5\\\"/><path d=\\\"M17.774 10.31a1.12 1.12 0 0 0-1.549 0 2.5 2.5 0 0 1-3.451 0 1.12 1.12 0 0 0-1.548 0 2.5 2.5 0 0 1-3.452 0 1.12 1.12 0 0 0-1.549 0 2.5 2.5 0 0 1-3.77-3.248l2.889-4.184A2 2 0 0 1 7 2h10a2 2 0 0 1 1.653.873l2.895 4.192a2.5 2.5 0 0 1-3.774 3.244\\\"/><path d=\\\"M4 10.95V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8.05\\\"/>\",\"sun\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"4\\\"/><path d=\\\"M12 2v2\\\"/><path d=\\\"M12 20v2\\\"/><path d=\\\"m4.93 4.93 1.41 1.41\\\"/><path d=\\\"m17.66 17.66 1.41 1.41\\\"/><path d=\\\"M2 12h2\\\"/><path d=\\\"M20 12h2\\\"/><path d=\\\"m6.34 17.66-1.41 1.41\\\"/><path d=\\\"m19.07 4.93-1.41 1.41\\\"/>\",\"sunrise\":\"<path d=\\\"M12 2v8\\\"/><path d=\\\"m4.93 10.93 1.41 1.41\\\"/><path d=\\\"M2 18h2\\\"/><path d=\\\"M20 18h2\\\"/><path d=\\\"m19.07 10.93-1.41 1.41\\\"/><path d=\\\"M22 22H2\\\"/><path d=\\\"m8 6 4-4 4 4\\\"/><path d=\\\"M16 18a4 4 0 0 0-8 0\\\"/>\",\"table\":\"<path d=\\\"M12 3v18\\\"/><rect width=\\\"18\\\" height=\\\"18\\\" x=\\\"3\\\" y=\\\"3\\\" rx=\\\"2\\\"/><path d=\\\"M3 9h18\\\"/><path d=\\\"M3 15h18\\\"/>\",\"tag\":\"<path d=\\\"M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z\\\"/><circle cx=\\\"7.5\\\" cy=\\\"7.5\\\" r=\\\".5\\\" fill=\\\"currentColor\\\"/>\",\"target\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"6\\\"/><circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"2\\\"/>\",\"terminal\":\"<path d=\\\"M12 19h8\\\"/><path d=\\\"m4 17 6-6-6-6\\\"/>\",\"test-tube\":\"<path d=\\\"M14.5 2v17.5c0 1.4-1.1 2.5-2.5 2.5c-1.4 0-2.5-1.1-2.5-2.5V2\\\"/><path d=\\\"M8.5 2h7\\\"/><path d=\\\"M14.5 16h-5\\\"/>\",\"thermometer\":\"<path d=\\\"M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z\\\"/>\",\"thumbs-down\":\"<path d=\\\"M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z\\\"/><path d=\\\"M17 14V2\\\"/>\",\"thumbs-up\":\"<path d=\\\"M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z\\\"/><path d=\\\"M7 10v12\\\"/>\",\"timer\":\"<line x1=\\\"10\\\" x2=\\\"14\\\" y1=\\\"2\\\" y2=\\\"2\\\"/><line x1=\\\"12\\\" x2=\\\"15\\\" y1=\\\"14\\\" y2=\\\"11\\\"/><circle cx=\\\"12\\\" cy=\\\"14\\\" r=\\\"8\\\"/>\",\"trash\":\"<path d=\\\"M10 11v6\\\"/><path d=\\\"M14 11v6\\\"/><path d=\\\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\\\"/><path d=\\\"M3 6h18\\\"/><path d=\\\"M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\\\"/>\",\"trash-2\":\"<path d=\\\"M10 11v6\\\"/><path d=\\\"M14 11v6\\\"/><path d=\\\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\\\"/><path d=\\\"M3 6h18\\\"/><path d=\\\"M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\\\"/>\",\"trending-down\":\"<path d=\\\"M16 17h6v-6\\\"/><path d=\\\"m22 17-8.5-8.5-5 5L2 7\\\"/>\",\"trending-up\":\"<path d=\\\"M16 7h6v6\\\"/><path d=\\\"m22 7-8.5 8.5-5-5L2 17\\\"/>\",\"triangle-alert\":\"<path d=\\\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\\\"/><path d=\\\"M12 9v4\\\"/><path d=\\\"M12 17h.01\\\"/>\",\"trophy\":\"<path d=\\\"M10 14.66V17a1 1 0 0 1-1 1 2 2 0 0 0-2 2v2\\\"/><path d=\\\"M14 14.66V17a1 1 0 0 0 1 1 2 2 0 0 1 2 2v2\\\"/><path d=\\\"M17.916 10H19.5A2.5 2.5 0 0 0 22 7.5V5a1 1 0 0 0-1-1h-3\\\"/><path d=\\\"M4 22h16\\\"/><path d=\\\"M6 9a6 6 0 0 0 12 0V3a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1z\\\"/><path d=\\\"M6.084 10H4.5A2.5 2.5 0 0 1 2 7.5V5a1 1 0 0 1 1-1h3\\\"/>\",\"truck\":\"<path d=\\\"M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2\\\"/><path d=\\\"M15 18H9\\\"/><path d=\\\"M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.624l-3.48-4.35A1 1 0 0 0 17.52 8H14\\\"/><circle cx=\\\"17\\\" cy=\\\"18\\\" r=\\\"2\\\"/><circle cx=\\\"7\\\" cy=\\\"18\\\" r=\\\"2\\\"/>\",\"umbrella\":\"<path d=\\\"M12 13v7a2 2 0 0 0 4 0\\\"/><path d=\\\"M12 2v2\\\"/><path d=\\\"M20.992 13a1 1 0 0 0 .97-1.274 10.284 10.284 0 0 0-19.923 0A1 1 0 0 0 3 13z\\\"/>\",\"unlock\":\"<rect width=\\\"18\\\" height=\\\"11\\\" x=\\\"3\\\" y=\\\"11\\\" rx=\\\"2\\\" ry=\\\"2\\\"/><path d=\\\"M7 11V7a5 5 0 0 1 9.9-1\\\"/>\",\"upload\":\"<path d=\\\"M12 3v12\\\"/><path d=\\\"m17 8-5-5-5 5\\\"/><path d=\\\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\\\"/>\",\"user\":\"<path d=\\\"M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2\\\"/><circle cx=\\\"12\\\" cy=\\\"7\\\" r=\\\"4\\\"/>\",\"users\":\"<path d=\\\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\\\"/><path d=\\\"M16 3.128a4 4 0 0 1 0 7.744\\\"/><path d=\\\"M22 21v-2a4 4 0 0 0-3-3.87\\\"/><circle cx=\\\"9\\\" cy=\\\"7\\\" r=\\\"4\\\"/>\",\"utensils\":\"<path d=\\\"M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2\\\"/><path d=\\\"M7 2v20\\\"/><path d=\\\"M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7\\\"/>\",\"video\":\"<path d=\\\"m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5\\\"/><rect x=\\\"2\\\" y=\\\"6\\\" width=\\\"14\\\" height=\\\"12\\\" rx=\\\"2\\\"/>\",\"wallet\":\"<path d=\\\"M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1\\\"/><path d=\\\"M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4\\\"/>\",\"waves\":\"<path d=\\\"M2 12q2.5 2 5 0t5 0 5 0 5 0\\\"/><path d=\\\"M2 19q2.5 2 5 0t5 0 5 0 5 0\\\"/><path d=\\\"M2 5q2.5 2 5 0t5 0 5 0 5 0\\\"/>\",\"wifi\":\"<path d=\\\"M12 20h.01\\\"/><path d=\\\"M2 8.82a15 15 0 0 1 20 0\\\"/><path d=\\\"M5 12.859a10 10 0 0 1 14 0\\\"/><path d=\\\"M8.5 16.429a5 5 0 0 1 7 0\\\"/>\",\"wind\":\"<path d=\\\"M12.8 19.6A2 2 0 1 0 14 16H2\\\"/><path d=\\\"M17.5 8a2.5 2.5 0 1 1 2 4H2\\\"/><path d=\\\"M9.8 4.4A2 2 0 1 1 11 8H2\\\"/>\",\"wrench\":\"<path d=\\\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z\\\"/>\",\"x\":\"<path d=\\\"M18 6 6 18\\\"/><path d=\\\"m6 6 12 12\\\"/>\",\"x-circle\":\"<circle cx=\\\"12\\\" cy=\\\"12\\\" r=\\\"10\\\"/><path d=\\\"m15 9-6 6\\\"/><path d=\\\"m9 9 6 6\\\"/>\",\"zap\":\"<path d=\\\"M15.914 4a1.5 1.5 0 00-2.474-1.561l-9 9A1.5 1.5 0 005.5 14h4.002a.5.5 0 01.471.666L8.086 20a1.5 1.5 0 002.475 1.56l9-9A1.5 1.5 0 0018.5 10h-3.997a.5.5 0 01-.472-.667z\\\"/>\"};\n  // ICONS:END\n  const ICON_SIZE = {xs:1, sm:1, md:1, lg:1, xl:1};\n  const iconSvg = shapes => `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"1em\" height=\"1em\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">${shapes}</svg>`;\n  // SVG elements and attributes that are written camelCase in SVG itself.\n  const SVG_TAGS = new Set(['svg','g','path','rect','circle','ellipse','line','polyline','polygon','text','tspan','defs','marker','linearGradient','radialGradient','stop','clipPath','pattern','use','title']);\n  const SVG_CAMEL = new Set(['viewBox','markerWidth','markerHeight','refX','refY','preserveAspectRatio','gradientUnits','gradientTransform','patternUnits','patternContentUnits','markerUnits','startOffset','textLength','lengthAdjust','clipPathUnits']);\n  // safe (live HTML, shown in a page rather than drawn to an image): no event attributes or script URLs.\n  function svgAttrs(p, isRoot, safe = false) {\n    const out = [];\n    for (const [key, value] of Object.entries(p)) {\n      if (['key','xmlns','children','style'].includes(key) || value == null || typeof value === 'object') continue;\n      const name = key === 'className' ? 'class' : SVG_CAMEL.has(key) ? key : key.replace(/[A-Z]/g, c => `-${c.toLowerCase()}`);\n      if (!/^[a-z][\\w:-]*$/i.test(name)) continue;\n      if (safe && (/^on/i.test(name) || /^\\s*(javascript|data|vbscript):/i.test(String(value)))) continue;\n      out.push(` ${name}=\"${escapeHtml(value)}\"`);\n    }\n    if (isRoot) out.push(' xmlns=\"http://www.w3.org/2000/svg\" style=\"display:block;max-width:100%;height:auto\"');\n    return out.join('');\n  }\n  const PALETTE = ['#3a83f7','#53b559','#ee7c37','#924ff7','#cf6194','#d2a02b'];\n  function chartSvg(p, pie) {\n    const {rows, xKey, series} = chartModel(p, pie), W = 640, H = Math.max(180, Math.min(480, Number(p.height) || 280));\n    const color = (s, i) => safeCss(s?.color) || safeCss(s?.fill) || PALETTE[i % PALETTE.length];\n    const svg = body => `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${W} ${H}\" width=\"100%\" style=\"display:block;height:auto\" font-size=\"12\" fill=\"#5d5d5d\">${body}</svg>`;\n    if (!rows.length || !series.length) return `<div class=\"widget\">${escapeHtml(t('dil.chartEmptyHtml'))}</div>`;\n    if (pie) {\n      const s = series[0], values = rows.map(r => Math.max(0, Number(r[s.dataKey]) || 0)), total = values.reduce((a, b) => a + b, 0) || 1;\n      const cx = H / 2, cy = H / 2, r = H / 2 - 16;let angle = -Math.PI / 2, out = '';\n      values.forEach((v, i) => {\n        const next = angle + v / total * Math.PI * 2, large = next - angle > Math.PI ? 1 : 0;\n        const [x1, y1, x2, y2] = [cx + r * Math.cos(angle), cy + r * Math.sin(angle), cx + r * Math.cos(next), cy + r * Math.sin(next)];\n        out += v >= total ? `<circle cx=\"${cx}\" cy=\"${cy}\" r=\"${r}\" fill=\"${PALETTE[i % PALETTE.length]}\"/>` : `<path d=\"M${cx} ${cy} L${x1.toFixed(2)} ${y1.toFixed(2)} A${r} ${r} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z\" fill=\"${PALETTE[i % PALETTE.length]}\" stroke=\"#fff\" stroke-width=\"2\"/>`;\n        angle = next;\n      });\n      rows.forEach((row, i) => {out += `<rect x=\"${H + 24}\" y=\"${24 + i * 22}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"${PALETTE[i % PALETTE.length]}\"/><text x=\"${H + 40}\" y=\"${33 + i * 22}\" fill=\"#0d0d0d\">${escapeHtml(t('dil.pieItem', row[xKey], formatNumber(values[i]) + (s.valueSuffix || ''), Math.round(values[i] / total * 100)))}</text>`;});\n      return svg(out);\n    }\n    const line = p.showDots === true || series.some(s => s.type === 'line' || s.chartType === 'line');\n    const values = rows.flatMap(r => series.map(s => Number(r[s.dataKey]))).filter(Number.isFinite);\n    let min = Math.min(0, ...values), max = Math.max(0, ...values);if (max === min) max = min + 1;\n    const rough = (max - min) / 4, mag = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(v => v >= rough);\n    min = Math.floor(min / step) * step;max = Math.ceil(max / step) * step;\n    const L = 48, R = 12, T = 30, B = 30, plotW = W - L - R, plotH = H - T - B, y = v => T + (max - v) / (max - min) * plotH, band = plotW / rows.length;\n    let out = '';\n    for (let v = min; v <= max + step / 2; v += step) out += `<line x1=\"${L}\" x2=\"${W - R}\" y1=\"${y(v).toFixed(1)}\" y2=\"${y(v).toFixed(1)}\" stroke=\"rgba(13,13,13,${Math.abs(v) < step / 1e6 ? '.25' : '.08'})\"/><text x=\"${L - 6}\" y=\"${(y(v) + 4).toFixed(1)}\" text-anchor=\"end\">${escapeHtml(formatNumber(v))}</text>`;\n    const every = Math.ceil(rows.length / 12);\n    rows.forEach((row, i) => {if (i % every === 0) out += `<text x=\"${(L + band * (i + .5)).toFixed(1)}\" y=\"${H - 10}\" text-anchor=\"middle\">${escapeHtml(String(row[xKey] ?? ''))}</text>`;});\n    series.forEach((s, si) => {\n      if (line) {\n        const pts = rows.map((row, i) => [L + band * (i + .5), y(Number(row[s.dataKey]) || 0)]);\n        out += `<polyline points=\"${pts.map(([a, b]) => `${a.toFixed(1)},${b.toFixed(1)}`).join(' ')}\" fill=\"none\" stroke=\"${color(s, si)}\" stroke-width=\"2\"/>`;\n        if (rows.length <= 40) out += pts.map(([a, b]) => `<circle cx=\"${a.toFixed(1)}\" cy=\"${b.toFixed(1)}\" r=\"3\" fill=\"${color(s, si)}\"/>`).join('');\n      } else {\n        const group = band * .7, w = group / series.length;\n        rows.forEach((row, i) => {const v = Number(row[s.dataKey]) || 0, top = y(Math.max(v, 0)), bottom = y(Math.min(v, 0));out += `<rect x=\"${(L + band * i + (band - group) / 2 + w * si).toFixed(1)}\" y=\"${top.toFixed(1)}\" width=\"${Math.max(1, w - 2).toFixed(1)}\" height=\"${Math.max(1, bottom - top).toFixed(1)}\" rx=\"2\" fill=\"${color(s, si)}\"/>`;});\n      }\n      out += `<rect x=\"${L + si * 120}\" y=\"6\" width=\"10\" height=\"10\" rx=\"2\" fill=\"${color(s, si)}\"/><text x=\"${L + si * 120 + 16}\" y=\"15\" fill=\"#0d0d0d\">${escapeHtml(s.label || s.dataKey)}</text>`;\n    });\n    return svg(out);\n  }\n  // Well-formed XHTML, so it can be embedded in an SVG foreignObject.\n  // opts.live (the HTML export): working controls, real links and images, MathML formulas;\n  // see liveHtml below. Without opts the output is unchanged (card images).\n  function toHtml(tree, opts = {}) {\n    const live = opts.live ? liveHtml(opts) : null;\n    function walk(node, ctx = {}) {\n      if (node == null || node === false || node === true) return '';\n      if (typeof node !== 'object') return escapeHtml(node);\n      if (Array.isArray(node)) return node.map(n => walk(n, ctx)).join('');\n      if (node.type === 'radio-group' && !ctx.svg && (node.children || []).some(isUnknown)) node = {...node, children:node.children.map(asRadio)};\n      const p = node.props || {}, kids = (c = ctx) => walk(node.children, c), inline = () => walk(node.children, {...ctx, inline:true});\n      if (ctx.svg) {\n        if (!SVG_TAGS.has(node.type)) return kids();\n        return `<${node.type}${svgAttrs(p, false, !!live)}>${kids()}</${node.type}>`;\n      }\n      if (live) {const out = live(node, p, ctx, kids, inline);if (out !== undefined) return out;}\n      switch (node.type) {\n        case 'svg': return `<svg${svgAttrs(p, true, !!live)}>${kids({svg:true})}</svg>`;\n        case 'bold': return `<strong>${inline()}</strong>`;\n        case 'italic': return `<em>${inline()}</em>`;\n        case 'strike': case 'strikethrough': return `<s>${inline()}</s>`;\n        case 'underline': return `<u>${inline()}</u>`;\n        case 'code': return `<code>${inline()}</code>`;\n        case 'link': return `<span class=\"link\">${inline()}</span>`;\n        case 'input': case 'textarea': return `<span class=\"input${node.type === 'textarea' ? ' input-area' : ''}\">${escapeHtml(p.value || p.placeholder || '')}</span>`;\n        case 'date-picker': return `<span class=\"select date\"${p.block ? ' style=\"display:flex;width:100%\"' : ''}><span class=\"icon c-secondary\">${ICON_SVG.calendar ? iconSvg(ICON_SVG.calendar) : ''}</span><span>${escapeHtml(dateText(p.value, p.placeholder))}</span></span>`;\n        // A carousel is a strip of items at their own width; the card shows the first ones, as ChatGPT does.\n        case 'carousel': return `<div class=\"carousel\"${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;\n        case 'carousel-item': return `<div class=\"carousel-item\"${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;\n        // A flow is a grid (a \"bento\" of tiles); its items span columns.\n        case 'flow': return `<div class=\"grid flow\"${boxStyle({columns:2, ...p})}>${kids({...ctx, inline:false})}</div>`;\n        case 'flow-item': return `<div class=\"grid-item\"${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;\n        case 'spacer': return '<div style=\"flex:1 1 auto\"></div>';\n        case 'col': return `<div class=\"box\"${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;\n        // A form with direction:\"row\" keeps its input and submit button on one line.\n        case 'form': return `<div class=\"box${p.direction === 'row' ? ' form-row' : ''}\"${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;\n        // A clickable panel (a folding section's header) is a box; direction:\"row\" keeps its title and chevron on one line.\n        case 'pressable': return `<div class=\"box${p.direction === 'row' ? ' dir-row' : ''}\"${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;\n        case 'favicon': return '';\n        case 'cite': if (p.file) return `<span class=\"cite\">${escapeHtml(p.file)}</span>`;return (Array.isArray(p.items) ? p.items : []).slice(0, 1).map(i => `<span class=\"cite\">${escapeHtml(i.label)}${p.items.length > 1 ? ` +${p.items.length - 1}` : ''}</span>`).join('');\n        case 'writing-block': return `<pre class=\"codeblk\">${escapeHtml(String(p.value ?? '').trim())}</pre>`;\n        case 'math': return p.block ? `<div class=\"math math-block\">${texHtml(p.value ?? '')}</div>` : `<span class=\"math\">${texHtml(p.value ?? '')}${inline()}</span>`;\n        case 'title': return `<div class=\"${textClasses(p, 'title')}\"${textStyle(p)}>${inline()}</div>`;\n        case 'text': {const body = p.highlight ? `<mark>${inline()}</mark>` : inline();return ctx.inline || p.inline ? `<span class=\"${textClasses(p, 't')}\"${textStyle(p)}>${body}</span>` : `<p class=\"${textClasses(p, 't')}\"${textStyle(p)}>${body}</p>`;}\n        case 'caption': return ctx.inline ? `<span class=\"caption\">${inline()}</span>` : `<p class=\"caption\"${textStyle(p)}>${inline()}</p>`;\n        case 'checkbox': return `<div class=\"cb\"><span class=\"cb-box${p.checked ? ' on' : ''}\">${p.checked ? '✓' : ''}</span><span>${inline()}</span></div>`;\n        case 'radio-group': return `<div class=\"radios${p.direction === 'row' ? ' dir-row' : ''}\">${kids({...ctx, radio:String(p.value ?? '')})}</div>`;\n        case 'radio': {const on = ctx.radio !== undefined && String(p.value) === ctx.radio;return `<div class=\"cb\"><span class=\"rb${on ? ' on' : ''}\">${on ? '<span class=\"rb-dot\"></span>' : ''}</span><span>${inline()}</span></div>`;}\n        case 'divider': return '<hr class=\"hr\"/>';\n        case 'code-block': return `<pre class=\"codeblk\"><code>${escapeHtml(String(p.value ?? '').replace(/^\\n+|\\n+$/g, ''))}</code></pre>`;\n        case 'card': return `<div class=\"card\"${boxStyle(p)}>${kids()}</div>`;\n        case 'box': case 'row': case 'grid': case 'grid-item': {\n          // An empty box is a bar segment or swatch: fill the row's height.\n          const fill = !(node.children || []).some(c => c != null && c !== false && c !== '') && p.height == null && p.size == null ? ' data-fill=\"1\"' : '';\n          // direction turns a box sideways (a stacked bar's segments) or a row upright.\n          const dir = String(p.direction ?? '').toLowerCase(), turn = node.type === 'row' ? (/^(col|column|vertical)$/.test(dir) ? ' dir-col' : '') : node.type === 'box' && /^(row|horizontal)$/.test(dir) ? ' dir-row' : '';\n          return `<div class=\"${node.type}${turn}\"${fill}${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;\n        }\n        case 'table': return `<table class=\"tbl\"><tbody>${kids({...ctx, table:'rows'})}</tbody></table>`;\n        case 'table-row': return `<tr>${kids({...ctx, table:'cells'})}</tr>`;\n        case 'table-cell': {const tag = p.header ? 'th' : 'td', cols = Math.floor(Number(p.colSpan)), align = p.align === 'end' || p.align === 'right' ? 'right' : p.align === 'center' ? 'center' : null;return `<${tag}${cols > 1 ? ` colspan=\"${Math.min(12, cols)}\"` : ''}${align ? ` style=\"text-align:${align}\"` : ''}>${kids({...ctx, inline:false, table:null})}</${tag}>`;}\n        case 'list': {const tag = p.marker === 'number' ? 'ol' : 'ul';return `<${tag} class=\"lst\">${kids()}</${tag}>`;}\n        case 'list-item': return `<li>${kids({...ctx, inline:false})}</li>`;\n        case 'blockquote': return `<blockquote class=\"bq\">${kids()}</blockquote>`;\n        case 'badge': return `<span class=\"badge b-${String(p.color || 'default').replace(/[^\\w-]/g, '')}\">${inline()}</span>`;\n        // Lucide's vector icon when it has the name; else the old symbol, else a small dot.\n        case 'icon': return `<span class=\"icon${p.color ? ` c-${String(p.color).replace(/[^\\w-]/g, '')}` : ''}${ICON_SIZE[p.size] ? ` icon-${p.size}` : ''}\">${ICON_SVG[p.name] ? iconSvg(ICON_SVG[p.name]) : ICONS[p.name] || iconSvg('<circle cx=\"12\" cy=\"12\" r=\"3\" fill=\"currentColor\"/>')}</span>`;\n        case 'button': return `<span class=\"${btnClass(p)}\">${inline()}</span>`;\n        case 'slider': {const min = Number(p.min ?? 0), max = Number(p.max ?? 100), pct = max > min ? Math.max(0, Math.min(100, (Number(p.value ?? min) - min) / (max - min) * 100)) : 0;// As ChatGPT draws it: a pale 24px track, no fill, a 20px thumb kept 2px inside the ends.\n          return `<div class=\"slider\"><div class=\"slider-thumb\" style=\"left:calc(2px + (100% - 24px) * ${(pct / 100).toFixed(4)})\"></div></div>${marksHtml(p)}`;}\n        case 'segmented-control': return `<div class=\"seg${p.block ? ' seg-block' : ''}\">${(Array.isArray(p.options) ? p.options : []).map(o => {const value = o && typeof o === 'object' ? o.value : o;return `<span class=\"seg-opt${value === p.value ? ' on' : ''}\">${escapeHtml(optionLabel([o], value))}</span>`;}).join('')}</div>`;\n        case 'select': return `<span class=\"select\"><span>${escapeHtml(optionLabel(p.options, p.value))}</span><span class=\"c-secondary\">▾</span></span>`;\n        case 'chart': return chartSvg(p, false);\n        case 'pie-chart': return chartSvg(p, true);\n        case 'image': {\n          // Remote images cannot be loaded offscreen: the panel downloads them first and passes\n          // a data URL (props.data); without one, a placeholder of the image's own size keeps the layout.\n          const sized = /^\\d+(\\.\\d+)?px$/.test(String(p.width)), width = sized ? String(p.width) : '180px', [rw, rh] = String(p.ratio || '4:3').split(':').map(Number);\n          // A share of its box (width=\"100%\" in a 124px column) fills that box at the image's ratio;\n          // drawn at the default 180px it would spill over the text beside it.\n          if (/^\\d+(\\.\\d+)?%$/.test(String(p.width))) {\n            const size = `width:${escapeHtml(String(p.width))};max-width:100%;height:auto;aspect-ratio:${rw > 0 && rh > 0 ? `${rw}/${rh}` : '4/3'}`;\n            if (/^data:image\\//.test(p.data || '')) return `<img class=\"img-real\" alt=\"\" src=\"${escapeHtml(p.data)}\" style=\"${size}\"/>`;\n            return `<div class=\"img img-ph\" style=\"${size};box-sizing:border-box\"><span>🖼</span><span class=\"img-alt\">${escapeHtml(String(p.alt || t('dil.image')).slice(0, 60))}</span></div>`;\n          }\n          const height = rw > 0 && rh > 0 ? `${Math.round(parseFloat(width) * rh / rw)}px` : '135px';\n          // A Markdown image in a card (a chart) has no size: ChatGPT shows it whole, as wide as its column.\n          if (/^data:image\\//.test(p.data || '') && !sized && !p.ratio) return `<img class=\"img-real img-whole\" alt=\"\" src=\"${escapeHtml(p.data)}\"/>`;\n          if (/^data:image\\//.test(p.data || '')) return `<img class=\"img-real\" alt=\"\" src=\"${escapeHtml(p.data)}\" style=\"width:${width};height:${height}\"/>`;\n          return `<div class=\"img img-ph\" style=\"width:${width};height:${height}\"><span>🖼</span><span class=\"img-alt\">${escapeHtml(String(p.alt || t('dil.image')).slice(0, 60))}</span></div>`;\n        }\n        case 'image-group': return `<div class=\"img-row\">${kids()}</div>`;\n        case 'map-image': case 'learning-image': return '';\n        case '__chatgptClientDefinedWidget': return `<div class=\"widget\">${escapeHtml(t('dil.appSaved'))}</div>`;\n        default: {\n          if (!isUnknown(node)) return ctx.inline || inlineTypes.has(node.type) ? inline() : `<div>${kids({...ctx, table:null})}</div>`;\n          // A component this renderer does not know: its text props, then its children, so no word is lost.\n          // In a table it stands for a row (its cells, or itself in one cell) or a cell.\n          const {line, lists} = propParts(p, textOf(node.children)), sep = ' · ';\n          if (ctx.table === 'rows') return (node.children || []).some(c => c?.type === 'table-cell') ? `<tr>${kids({...ctx, table:'cells'})}</tr>` : `<tr><td>${escapeHtml([...line, ...lists.flat()].join(sep))}${kids({...ctx, table:null})}</td></tr>`;\n          if (ctx.table === 'cells') return `<td>${escapeHtml([...line, ...lists.flat()].join(sep))}${kids({...ctx, table:null})}</td>`;\n          if (ctx.inline) {const words = [...line, ...lists.flat()].join(sep), rest = inline();return escapeHtml(words) + (words && rest ? sep : '') + rest;}\n          const head = (line.length ? `<p class=\"t\">${escapeHtml(line.join(sep))}</p>` : '') + lists.map(l => `<ul class=\"lst\">${l.map(x => `<li>${escapeHtml(x)}</li>`).join('')}</ul>`).join('');\n          return `<div>${head}${kids({...ctx, table:null})}</div>`;\n        }\n      }\n    }\n    return walk(tree);\n  }\n  // The HTML export's version of the components that differ from a card image: controls that\n  // work (each event prop is a number into the live handlers, see evaluate), links that open,\n  // pictures from opts.image(src), formulas from opts.math(tex, block), AppBlocks from\n  // opts.widget(invocationId). The same markup is the page's static copy, without handlers.\n  // Returns undefined to use the card-image branch.\n  const json = value => escapeHtml(JSON.stringify(value ?? null));\n  const safeUrl = url => typeof url === 'string' && /^(https?:|mailto:)/i.test(url.trim()) ? url.trim().replace(/\\?utm_source=chatgpt\\.com&/, '?').replace(/[?&]utm_source=chatgpt\\.com(?![\\w%.~-])/, '') : '';\n  function liveHtml(opts) {\n    const on = (p, name) => p.__on && Number.isInteger(p.__on[name]) ? ` data-on=\"${p.__on[name]}\"` : '';\n    const anchor = (url, body, cls = '') => `<a${cls ? ` class=\"${cls}\"` : ''} href=\"${escapeHtml(url)}\" target=\"_blank\" rel=\"noopener noreferrer\">${body}</a>`;\n    const valueOf = o => o && typeof o === 'object' ? o.value : o;\n    return (node, p, ctx, kids, inline) => {\n      switch (node.type) {\n        case 'link': {const url = safeUrl(p.href || p.url);return url ? anchor(url, inline(), 'link') : inline();}\n        case 'cite': {\n          if (p.file) return undefined;\n          const items = (Array.isArray(p.items) ? p.items : []).filter(i => safeUrl(i?.url));\n          if (!items.length) return '';\n          const one = i => anchor(safeUrl(i.url), escapeHtml(i.label));\n          return `<span class=\"cite\">${one(items[0])}${items.length > 1 ? `<span class=\"cite-more\"> +${items.length - 1}<span class=\"cite-list\">${items.slice(1).map(one).join('')}</span></span>` : ''}</span>`;\n        }\n        case 'math': {\n          const tex = String(p.value ?? textOf(node.children)), out = opts.math?.(tex, !!p.block);\n          return typeof out === 'string' ? (p.block ? `<div class=\"math-block\">${out}</div>` : out) : undefined;\n        }\n        case 'image': {\n          const src = p.src && opts.image?.(p.src);\n          if (!src) return undefined;\n          const sized = /^\\d+(\\.\\d+)?px$/.test(String(p.width)), width = sized ? String(p.width) : '180px', [rw, rh] = String(p.ratio || '4:3').split(':').map(Number);\n          const height = rw > 0 && rh > 0 ? `${Math.round(parseFloat(width) * rh / rw)}px` : '135px', alt = escapeHtml(String(p.alt || ''));\n          const img = !sized && !p.ratio ? `<img class=\"img-real img-whole\" alt=\"${alt}\" src=\"${escapeHtml(src)}\"/>` : `<img class=\"img-real\" alt=\"${alt}\" src=\"${escapeHtml(src)}\" style=\"width:${width};height:${height}\"/>`;\n          return safeUrl(p.href) ? anchor(safeUrl(p.href), img, 'img-link') : img;\n        }\n        case 'slider': {\n          const min = Number(p.min ?? 0), max = Number(p.max ?? 100), step = Number(p.step) > 0 ? Number(p.step) : 1, value = Number(p.value ?? min);\n          return `<input type=\"range\" class=\"slider-input\" min=\"${min}\" max=\"${max}\" step=\"${step}\" value=\"${Number.isFinite(value) ? value : min}\"${on(p, 'onChange')} aria-label=\"${escapeHtml(t('dil.sliderLabel'))}\"/>${marksHtml(p)}`;\n        }\n        case 'segmented-control': return `<div class=\"seg${p.block ? ' seg-block' : ''}\" role=\"tablist\">${(Array.isArray(p.options) ? p.options : []).map(o => {const v = valueOf(o), sel = v === p.value;return `<button type=\"button\" class=\"seg-opt${sel ? ' on' : ''}\" role=\"tab\" aria-selected=\"${sel}\"${on(p, 'onChange')} data-value=\"${json(v)}\">${escapeHtml(optionLabel([o], v))}</button>`;}).join('')}</div>`;\n        case 'select': return `<select class=\"select-input${p.block ? ' select-block' : ''}\"${on(p, 'onChange')}>${(Array.isArray(p.options) ? p.options : []).map(o => {const v = valueOf(o);return `<option data-value=\"${json(v)}\"${v === p.value ? ' selected=\"\"' : ''}>${escapeHtml(optionLabel([o], v))}</option>`;}).join('')}</select>`;\n        case 'checkbox': return `<div class=\"cb cb-live\" role=\"checkbox\" tabindex=\"0\" aria-checked=\"${!!p.checked}\"${on(p, 'onChange')} data-value=\"${json(!p.checked)}\"><span class=\"cb-box${p.checked ? ' on' : ''}\">${p.checked ? '✓' : ''}</span><span>${inline()}</span></div>`;\n        case 'radio-group': return `<div class=\"radios${p.direction === 'row' ? ' dir-row' : ''}\" role=\"radiogroup\">${kids({...ctx, radio:String(p.value ?? ''), radioOn:on(p, 'onChange')})}</div>`;\n        case 'radio': {const sel = ctx.radio !== undefined && String(p.value) === ctx.radio;return `<div class=\"cb rb-live\" role=\"radio\" tabindex=\"0\" aria-checked=\"${sel}\"${ctx.radioOn || ''} data-value=\"${json(p.value)}\"><span class=\"rb${sel ? ' on' : ''}\">${sel ? '<span class=\"rb-dot\"></span>' : ''}</span><span>${inline()}</span></div>`;}\n        // A submit button runs its form's onSubmit (data-submit); a disabled one cannot be pressed.\n        case 'button': return `<button type=\"button\" class=\"${btnClass(p)}\"${on(p, 'onClick')}${p.submit ? ' data-submit=\"\"' : ''}${p.disabled ? ' disabled=\"\"' : ''}>${inline()}</button>`;\n        // Not a <form>: the card frame's sandbox blocks form submission, so its onSubmit is called\n        // directly, from a submit button or Enter in one of its inputs.\n        case 'form': {const sub = p.__on && Number.isInteger(p.__on.onSubmit) ? ` data-form=\"${p.__on.onSubmit}\"` : '';return `<div class=\"box${p.direction === 'row' ? ' form-row' : ''}\"${sub}${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;}\n        case 'pressable': return `<div class=\"box pressable${p.direction === 'row' ? ' dir-row' : ''}\" role=\"button\" tabindex=\"0\"${on(p, 'onClick')}${boxStyle(p)}>${kids({...ctx, inline:false})}</div>`;\n        case 'input': return `<input type=\"text\" class=\"input\"${on(p, 'onChange')} value=\"${escapeHtml(p.value ?? '')}\" placeholder=\"${escapeHtml(p.placeholder ?? '')}\"/>`;\n        case 'textarea': return `<textarea class=\"input input-area\"${on(p, 'onChange')} placeholder=\"${escapeHtml(p.placeholder ?? '')}\">${escapeHtml(p.value ?? '')}</textarea>`;\n        // One day (\"2026-11-24\") is a date input that works; a range stays as drawn text.\n        case 'date-picker': return p.value == null || p.value === '' || /^\\d{4}-\\d{2}-\\d{2}$/.test(String(p.value)) ? `<input type=\"date\" class=\"input date-input\" value=\"${escapeHtml(p.value ?? '')}\"${on(p, 'onChange')}/>` : undefined;\n        case '__chatgptClientDefinedWidget': {const out = opts.widget?.(p.invocationId, p);return typeof out === 'string' && out ? out : undefined;}\n        case 'map-image': {const out = opts.map?.(p);return typeof out === 'string' ? out : undefined;}\n        case 'learning-image': return '';\n        // The drawn chart shows few of its numbers; the data stays one click away, as in the Markdown table.\n        case 'chart': case 'pie-chart': {\n          const pie = node.type === 'pie-chart', {rows, xKey, series} = chartModel(p, pie), cells = (tag, values) => `<tr>${values.map(v => `<${tag}>${escapeHtml(v ?? '')}</${tag}>`).join('')}</tr>`;\n          const data = rows.length && series.length ? `<details class=\"chart-data\"><summary>${escapeHtml(t('dil.chartData'))}</summary><table class=\"tbl\"><tbody>${cells('th', [xKey, ...series.map(s => s.label || s.dataKey)])}${rows.map(r => cells('td', [r[xKey], ...series.map(s => `${formatNumber(r[s.dataKey])}${s.valueSuffix || ''}`)])).join('')}</tbody></table></details>` : '';\n          return chartSvg(p, pie) + data;\n        }\n        default: return undefined;\n      }\n    };\n  }\n  const cardCss = () => CARD_CSS.replace('__CJK__', fonts());\n  // Styles for the live components above, added to the card styles in the HTML export.\n  const LIVE_CSS = `.dil-root.live{width:auto;padding:0;background:transparent}\n.slider-input{-webkit-appearance:none;appearance:none;display:block;box-sizing:border-box;width:100%;height:24px;margin:0;padding:2px;border-radius:9999px;background:rgba(0,0,0,.04);cursor:pointer;outline:none}\n.slider-input::-webkit-slider-runnable-track{height:20px;background:transparent}.slider-input::-moz-range-track{height:20px;background:transparent}\n.slider-input::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:20px;height:20px;box-sizing:border-box;border-radius:50%;background:#fff;border:1px solid rgba(0,0,0,.1);box-shadow:0 1px 2px rgba(0,0,0,.12)}\n.slider-input::-moz-range-thumb{width:20px;height:20px;box-sizing:border-box;border-radius:50%;background:#fff;border:1px solid rgba(0,0,0,.1);box-shadow:0 1px 2px rgba(0,0,0,.12)}\n.slider-input:hover::-webkit-slider-thumb{border-color:rgba(0,0,0,.2)}.slider-input:focus-visible{box-shadow:0 0 0 2px rgba(13,13,13,.2)}\nbutton.seg-opt{border:0;background:transparent;font:inherit;font-size:14px;line-height:20px;font-weight:500;cursor:pointer}button.seg-opt:not(.on):hover{color:#0d0d0d}\n.select-input{height:32px;max-width:100%;padding:0 8px;border:1px solid rgba(13,13,13,.15);border-radius:8px;background:#fff;color:#0d0d0d;font:inherit;font-size:14px}.select-block{width:100%}\n.cb-live,.rb-live,[data-on]{cursor:pointer;user-select:none}button.btn{font-family:inherit;cursor:pointer}button.btn:hover{opacity:.85}\n.pressable:hover{background-color:rgba(13,13,13,.03)}.dir-row{flex-direction:row}\ninput.input,textarea.input{font:inherit;font-size:14px;color:#0d0d0d;outline:none}textarea.input{resize:vertical}\n.dil-root.live .carousel{overflow-x:auto;scroll-snap-type:x mandatory}.dil-root.live .carousel-item{scroll-snap-align:start}\na.link{color:#2964aa}a.img-link{display:contents}.cite a{color:inherit;text-decoration:none}.cite-more{position:relative}.cite-list{display:none;position:absolute;left:0;top:100%;z-index:2;flex-direction:column;gap:2px;padding:6px 8px;background:#fff;border:1px solid rgba(13,13,13,.1);border-radius:10px;box-shadow:0 4px 16px rgba(0,0,0,.08)}.cite-more:hover .cite-list,.cite-more:focus-within .cite-list{display:flex}\n.math-block{display:block;text-align:center;overflow-x:auto;overflow-y:hidden;padding:4px 0}math{font-size:1.08em}\n.dil-toast{position:fixed;left:50%;bottom:8px;z-index:5;max-width:92%;transform:translateX(-50%);padding:6px 14px;border-radius:9999px;background:#0d0d0d;color:#fff;font-size:13px;line-height:18px;box-shadow:0 2px 10px rgba(0,0,0,.2)}\n.chart-data{margin-top:4px;font-size:13px;color:#5d5d5d}.chart-data summary{cursor:pointer}.chart-data .tbl{font-size:13px}\n.ab-frame{display:block;width:100%;height:480px;border:0;border-radius:12px;background:#fff}`;\n  // LaTeX to MathML Core, which Chrome draws natively. The source stays in an annotation, so\n  // copying and searching still find it. Returns null for input it cannot read (the caller\n  // shows the source); an unknown command keeps its name.\n  const MATH_IDENT = {alpha:'α', beta:'β', gamma:'γ', delta:'δ', epsilon:'ϵ', varepsilon:'ε', zeta:'ζ', eta:'η', theta:'θ', vartheta:'ϑ', iota:'ι', kappa:'κ', lambda:'λ', mu:'μ', nu:'ν', xi:'ξ', pi:'π', varpi:'ϖ', rho:'ρ', varrho:'ϱ', sigma:'σ', varsigma:'ς', tau:'τ', upsilon:'υ', phi:'ϕ', varphi:'φ', chi:'χ', psi:'ψ', omega:'ω',\n    Gamma:'Γ', Delta:'Δ', Theta:'Θ', Lambda:'Λ', Xi:'Ξ', Pi:'Π', Sigma:'Σ', Upsilon:'Υ', Phi:'Φ', Psi:'Ψ', Omega:'Ω', ell:'ℓ', hbar:'ℏ', infty:'∞', partial:'∂', nabla:'∇', emptyset:'∅', varnothing:'∅', aleph:'ℵ', Re:'ℜ', Im:'ℑ', wp:'℘', imath:'ı', jmath:'ȷ'};\n  const MATH_OP = {cdot:'·', times:'×', div:'÷', pm:'±', mp:'∓', le:'≤', leq:'≤', leqslant:'⩽', ge:'≥', geq:'≥', geqslant:'⩾', neq:'≠', ne:'≠', approx:'≈', equiv:'≡', sim:'∼', simeq:'≃', cong:'≅', propto:'∝', to:'→', rightarrow:'→', leftarrow:'←', gets:'←', Rightarrow:'⇒', Leftarrow:'⇐', leftrightarrow:'↔', Leftrightarrow:'⇔', iff:'⟺', implies:'⟹', mapsto:'↦', longrightarrow:'⟶', longleftarrow:'⟵', uparrow:'↑', downarrow:'↓', rightleftharpoons:'⇌', xrightarrow:'→',\n    in:'∈', notin:'∉', ni:'∋', subset:'⊂', subseteq:'⊆', supset:'⊃', supseteq:'⊇', cup:'∪', cap:'∩', setminus:'∖', wedge:'∧', land:'∧', vee:'∨', lor:'∨', neg:'¬', lnot:'¬', forall:'∀', exists:'∃', nexists:'∄', circ:'∘', bullet:'∙', star:'⋆', ast:'∗', oplus:'⊕', otimes:'⊗', odot:'⊙', perp:'⊥', parallel:'∥', mid:'∣', nmid:'∤', ll:'≪', gg:'≫', prec:'≺', succ:'≻',\n    ldots:'…', cdots:'⋯', vdots:'⋮', ddots:'⋱', dots:'…', prime:'′', degree:'°', angle:'∠', triangle:'△', square:'□', therefore:'∴', because:'∵', langle:'⟨', rangle:'⟩', lceil:'⌈', rceil:'⌉', lfloor:'⌊', rfloor:'⌋', vert:'|', Vert:'‖', '|':'‖', lbrace:'{', rbrace:'}', '{':'{', '}':'}', backslash:'∖', colon:':', '%':'%', '$':'$', '&':'&', '#':'#', '_':'_'};\n  const MATH_BIG = {sum:['∑', true], prod:['∏', true], coprod:['∐', true], bigcup:['⋃', true], bigcap:['⋂', true], bigoplus:['⨁', true], bigotimes:['⨂', true], int:['∫', false], iint:['∬', false], iiint:['∭', false], oint:['∮', false]};\n  const MATH_FN = new Set(['sin','cos','tan','cot','sec','csc','arcsin','arccos','arctan','sinh','cosh','tanh','coth','log','ln','lg','exp','det','dim','ker','deg','gcd','lcm','arg','max','min','sup','inf','lim','liminf','limsup','Pr','sgn','tr','rank','mod']);\n  const MATH_LIMITS = new Set(['lim','max','min','sup','inf','liminf','limsup']);\n  const MATH_SPACE = {',':'0.1667em', ':':'0.2222em', '>':'0.2222em', ';':'0.2778em', ' ':'0.25em', quad:'1em', qquad:'2em', '!':'-0.1667em', enspace:'0.5em', thinspace:'0.1667em', medspace:'0.2222em', thickspace:'0.2778em'};\n  const MATH_ACCENT = {hat:'^', widehat:'^', bar:'¯', overline:'¯', vec:'→', overrightarrow:'→', tilde:'~', widetilde:'~', dot:'˙', ddot:'¨', check:'ˇ', breve:'˘', acute:'´', grave:'`', overbrace:'⏞'};\n  const MATH_TEXT = new Set(['text','textrm','textbf','textit','textsf','texttt','textnormal','mbox','hbox']);\n  const MATH_DROP = new Set(['left','right','displaystyle','textstyle','scriptstyle','limits','nolimits','big','Big','bigg','Bigg','bigl','bigr','Bigl','Bigr','biggl','biggr','middle','nonumber','notag','label','tag']);\n  const DOUBLE = {C:'ℂ', H:'ℍ', N:'ℕ', P:'ℙ', Q:'ℚ', R:'ℝ', Z:'ℤ'}, SCRIPT = {B:'ℬ', E:'ℰ', F:'ℱ', H:'ℋ', I:'ℐ', L:'ℒ', M:'ℳ', R:'ℛ'};\n  const letterIn = (base, special) => ch => special[ch] || (/[A-Z]/.test(ch) ? String.fromCodePoint(base + ch.charCodeAt(0) - 65) : ch);\n  const MATH_FONT = {mathbb:letterIn(0x1D538, DOUBLE), Bbb:letterIn(0x1D538, DOUBLE), mathcal:letterIn(0x1D49C, SCRIPT), mathscr:letterIn(0x1D49C, SCRIPT)};\n  const MATH_STYLE = {mathbf:'font-weight:bold', boldsymbol:'font-weight:bold', bm:'font-weight:bold', mathsf:'font-family:sans-serif', mathtt:'font-family:monospace', mathit:'font-style:italic'};\n  const ENV_FENCE = {pmatrix:['(', ')'], bmatrix:['[', ']'], Bmatrix:['{', '}'], vmatrix:['|', '|'], Vmatrix:['‖', '‖'], cases:['{', ''], dcases:['{', ''], rcases:['', '}']};\n  function texMathml(source, display = false) {\n    const s = String(source), esc = escapeHtml;let i = 0, steps = 0;\n    const fail = () => {throw Error('tex');};\n    const space = () => {while (i < s.length && /\\s/.test(s[i])) i++;};\n    const name = () => {i++;const m = /^[a-zA-Z]+/.exec(s.slice(i));const n = m ? m[0] : s[i] || '';i += n.length || 1;return n;};\n    const mrow = items => items.length === 1 ? items[0] : `<mrow>${items.join('')}</mrow>`;\n    const mo = (c, attrs = '') => `<mo${attrs}>${esc(c)}</mo>`;\n    // Raw text up to the matching brace, for \\text{…} and environment names.\n    const raw = () => {space();if (s[i] !== '{') return s[i++] || '';let depth = 0, out = '';for (i++; i < s.length; i++) {if (s[i] === '\\\\' && i + 1 < s.length) {out += s[i] + s[i + 1];i++;continue;}if (s[i] === '{') depth++;else if (s[i] === '}' && !depth--) {i++;return out;}out += s[i];}return out;};\n    const arg = () => {space();if (s[i] === '{') {i++;const items = list();if (s[i] !== '}') fail();i++;return mrow(items);}return atom()?.html ?? '<mrow></mrow>';};\n    // A command at i: \"\\right\" but not \"\\rightarrow\".\n    const at = t => s.startsWith(t, i) && !(/[a-zA-Z]$/.test(t) && /[a-zA-Z]/.test(s[i + t.length] || ''));\n    const stop = () => i >= s.length || s[i] === '}' || s[i] === '&' || at('\\\\\\\\') || at('\\\\end') || at('\\\\right') || at('\\\\cr');\n    // A delimiter after \\left, \\right, \\big…\n    const delimiter = () => {space();if (s[i] === '\\\\') {const n = name();return n === '|' ? '‖' : MATH_OP[n] ?? n;}const c = s[i++];return c === '.' ? '' : c;};\n    function list() {\n      const out = [];\n      while (!stop()) {\n        if (++steps > 20000) fail();\n        const a = atom();if (!a) continue;\n        let sup = null, sub = null, primes = '';\n        for (;;) {\n          space();\n          if (s[i] === \"'\") {primes += '′';i++;}\n          else if (s[i] === '^' && sup == null) {i++;sup = arg();}\n          else if (s[i] === '_' && sub == null) {i++;sub = arg();}\n          else break;\n        }\n        if (primes) sup = sup == null ? mo(primes) : `<mrow>${mo(primes)}${sup}</mrow>`;\n        let html = a.html;\n        if (sup != null || sub != null) {\n          const under = a.limits && (display || a.always);\n          html = sup != null && sub != null ? `<${under ? 'munderover' : 'msubsup'}>${html}${sub}${sup}</${under ? 'munderover' : 'msubsup'}>`\n            : sub != null ? `<${under ? 'munder' : 'msub'}>${html}${sub}</${under ? 'munder' : 'msub'}>` : `<${under ? 'mover' : 'msup'}>${html}${sup}</${under ? 'mover' : 'msup'}>`;\n        }\n        out.push(html);\n      }\n      return out;\n    }\n    // Rows split by \\\\ and cells by &, up to \\end{name} (or the end of the source at the top level).\n    function table(env) {\n      const rows = [];let row = [];\n      for (;;) {\n        if (++steps > 20000) fail();\n        row.push(mrow(list()));\n        if (s[i] === '&') {i++;continue;}\n        if (at('\\\\\\\\') || at('\\\\cr')) {i += at('\\\\\\\\') ? 2 : 3;space();if (s[i] === '[') {while (i < s.length && s[i] !== ']') i++;i++;}rows.push(row);row = [];continue;}\n        rows.push(row);\n        if (at('\\\\end')) {i += 4;raw();}\n        else if (env && i < s.length) fail();\n        break;\n      }\n      if (rows.length > 1 && rows.at(-1).every(c => c === '<mrow></mrow>' || c === '')) rows.pop();\n      return rows;\n    }\n    function environment(env) {\n      if (env === 'array' || env === 'subarray') raw();\n      const rows = table(env), align = /^(aligned|align\\*?|split|alignat\\*?|eqnarray\\*?)$/.test(env) ? ' columnalign=\"right left right left right left\"' : /cases/.test(env) ? ' columnalign=\"left left\"' : '';\n      const body = `<mtable${align}>${rows.map(r => `<mtr>${r.map(c => `<mtd>${c}</mtd>`).join('')}</mtr>`).join('')}</mtable>`;\n      const [l, r] = ENV_FENCE[env] || ['', ''];\n      return l || r ? `<mrow>${l ? mo(l, ' fence=\"true\"') : ''}${body}${r ? mo(r, ' fence=\"true\"') : ''}</mrow>` : body;\n    }\n    function atom() {\n      space();if (i >= s.length) return null;\n      const c = s[i];\n      if (c === '{') {i++;const items = list();if (s[i] !== '}') fail();i++;return {html:mrow(items)};}\n      if (c === '^' || c === '_') return {html:'<mrow></mrow>'};\n      if (c === '\\\\') {\n        const n = name();\n        if (n === '\\\\' || n === 'newline') return null;\n        if (MATH_TEXT.has(n)) return {html:`<mtext>${esc(raw().replace(/\\\\([{}$%&#_ ])/g, '$1'))}</mtext>`};\n        if (n === 'operatorname' || n === 'mathrm' || n === 'rm') {const t = raw();return {html:/^[A-Za-z]+$/.test(t) ? `<mi mathvariant=\"normal\">${esc(t)}</mi>` : `<mrow>${texMathmlBody(t)}</mrow>`, limits:n === 'operatorname'};}\n        if (MATH_FONT[n]) {const t = raw();return {html:/^[A-Za-z ]*$/.test(t) ? `<mi>${esc([...t.replace(/\\s/g, '')].map(MATH_FONT[n]).join(''))}</mi>` : `<mrow>${texMathmlBody(t)}</mrow>`};}\n        if (MATH_STYLE[n]) return {html:`<mrow style=\"${MATH_STYLE[n]}\">${arg()}</mrow>`};\n        if (/^[dtc]?frac$/.test(n)) {const a = arg(), b = arg();return {html:`<mfrac${n === 'dfrac' ? ' displaystyle=\"true\"' : ''}>${a}${b}</mfrac>`};}\n        if (/^[dt]?binom$/.test(n)) {const a = arg(), b = arg();return {html:`<mrow>${mo('(')}<mfrac linethickness=\"0\">${a}${b}</mfrac>${mo(')')}</mrow>`};}\n        if (n === 'sqrt') {space();if (s[i] === '[') {i++;const items = [];while (i < s.length && s[i] !== ']') {const a = atom();if (a) items.push(a.html);space();}i++;const x = arg();return {html:`<mroot>${x}${mrow(items)}</mroot>`};}return {html:`<msqrt>${arg()}</msqrt>`};}\n        if (MATH_ACCENT[n]) return {html:`<mover accent=\"true\">${arg()}${mo(MATH_ACCENT[n], ' stretchy=\"true\"')}</mover>`};\n        if (n === 'underline' || n === 'underbrace') return {html:`<munder accentunder=\"true\">${arg()}${mo(n === 'underline' ? '_' : '⏟', ' stretchy=\"true\"')}</munder>`};\n        if (n === 'left') {const l = delimiter(), items = list();if (!at('\\\\right')) fail();i += 6;const r = delimiter();return {html:`<mrow>${l ? mo(l, ' fence=\"true\"') : ''}${items.join('')}${r ? mo(r, ' fence=\"true\"') : ''}</mrow>`};}\n        if (/^[bB]igg?[lrm]?$/.test(n)) {const d = delimiter();return d ? {html:mo(d, ' stretchy=\"false\"')} : null;}\n        if (n === 'begin') return {html:environment(raw().trim())};\n        if (n in MATH_SPACE) return {html:`<mspace width=\"${MATH_SPACE[n]}\"></mspace>`};\n        if (n === 'hspace' || n === 'kern') {raw();return {html:'<mspace width=\"0.5em\"></mspace>'};}\n        if (n === 'color' || n === 'textcolor') {raw();return n === 'textcolor' ? {html:arg()} : null;}\n        if (n === 'boxed' || n === 'fbox') return {html:`<mrow style=\"border:1px solid;padding:2px 4px\">${arg()}</mrow>`};\n        if (n === 'pmod') return {html:`<mrow>${mo('(')}<mi mathvariant=\"normal\">mod</mi><mspace width=\"0.25em\"></mspace>${arg()}${mo(')')}</mrow>`};\n        if (n === 'not') {const a = atom();return a ? {html:`<mrow>${a.html}${mo('̸')}</mrow>`} : null;}\n        if (MATH_BIG[n]) return {html:mo(MATH_BIG[n][0], ' largeop=\"true\"'), limits:MATH_BIG[n][1]};\n        if (MATH_FN.has(n)) return {html:`<mi>${esc(n)}</mi>`, limits:MATH_LIMITS.has(n), always:n === 'lim'};\n        if (MATH_IDENT[n]) return {html:`<mi${/^[A-Z]/.test(n) && n.length > 1 ? ' mathvariant=\"normal\"' : ''}>${MATH_IDENT[n]}</mi>`};\n        if (MATH_OP[n] !== undefined) return {html:mo(MATH_OP[n])};\n        if (MATH_DROP.has(n)) {if (/^(label|tag)$/.test(n)) raw();return null;}\n        return {html:`<mi mathvariant=\"normal\">${esc(n)}</mi>`};\n      }\n      const num = /^\\d+(?:\\.\\d+)?/.exec(s.slice(i));\n      if (num) {i += num[0].length;return {html:`<mn>${num[0]}</mn>`};}\n      i++;\n      if (c === '~') return {html:'<mspace width=\"0.25em\"></mspace>'};\n      if (/[A-Za-z]/.test(c)) return {html:`<mi>${c}</mi>`};\n      if (c === '-') return {html:mo('−')};\n      if (c === '*') return {html:mo('∗')};\n      if ('+=<>/!,;:|()[].?'.includes(c)) return {html:mo(c, '()[]|'.includes(c) ? ' stretchy=\"false\"' : '')};\n      if (/\\p{L}/u.test(c)) return {html:`<mi>${esc(c)}</mi>`};\n      return {html:mo(c)};\n    }\n    const texMathmlBody = text => texMathml.body(text, display);\n    try {\n      const rows = table(null);\n      const body = rows.length > 1 ? `<mtable columnalign=\"center\">${rows.map(r => `<mtr>${r.map(c => `<mtd>${c}</mtd>`).join('')}</mtr>`).join('')}</mtable>` : rows[0].length > 1 ? rows[0].join('<mspace width=\"1em\"></mspace>') : rows[0][0];\n      if (i < s.length) fail();\n      return {body};\n    } catch {return null;}\n  }\n  texMathml.body = (text, display) => {const r = texMathml(text, display);if (!r) throw Error('tex');return r.body;};\n  const mathml = (source, display = false) => {const r = texMathml(source, display);return r ? `<math${display ? ' display=\"block\"' : ''}><semantics><mrow>${r.body}</mrow><annotation encoding=\"application/x-tex\">${escapeHtml(source)}</annotation></semantics></math>` : null;};\n  // Puts new markup into a live card without rebuilding what did not change, so a slider being\n  // dragged, a focused field and a running AppBlock frame keep going. typing: the field the reader has\n  // just typed into, when that is what this drawing follows.\n  function morph(target, html, typing = null) {\n    const tpl = target.ownerDocument.createElement('template');tpl.innerHTML = html;\n    (function patch(parent, next) {\n      const a = [...parent.childNodes], b = [...next.childNodes];\n      b.forEach((n, k) => {\n        const o = a[k];\n        if (!o) return parent.append(n);\n        if (o.nodeType !== n.nodeType || o.nodeName !== n.nodeName || (o.nodeName === 'IFRAME' && o.getAttribute('srcdoc') !== n.getAttribute('srcdoc'))) return parent.replaceChild(n, o);\n        if (o.nodeType !== 1) {if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue;return;}\n        const frame = o.nodeName === 'IFRAME', drawn = o.getAttribute('value');\n        for (const at of [...o.attributes]) if (!n.hasAttribute(at.name) && !(frame && at.name === 'style')) o.removeAttribute(at.name);\n        for (const at of [...n.attributes]) if (o.getAttribute(at.name) !== at.value && !(frame && at.name === 'style')) o.setAttribute(at.name, at.value);\n        if (frame) return;\n        // What the reader is typing is left alone, even when the card shows it otherwise (two decimals,\n        // say: 1 typed is not turned into 1.00 under the cursor). A value the card changes for another\n        // reason (emptied after Enter, say) is shown even in the focused input.\n        if (o.nodeName === 'INPUT' || o.nodeName === 'TEXTAREA') {const v = o.nodeName === 'TEXTAREA' ? n.textContent : n.getAttribute('value') ?? '';\n          const before = o.nodeName === 'TEXTAREA' ? o.textContent : drawn ?? '';\n          if (o.value !== v && (o.ownerDocument.activeElement !== o || (o !== typing && v !== before))) o.value = v;if (o.nodeName === 'INPUT') return;}\n        patch(o, n);\n        if (o.nodeName === 'SELECT') {const k2 = [...o.options].findIndex(x => x.hasAttribute('selected'));if (k2 >= 0) o.selectedIndex = k2;}\n      });\n      for (let k = a.length - 1; k >= b.length; k--) a[k].remove();\n    })(target, tpl.content);\n  }\n  // An AppBlock frame sizes itself to its content; elements as tall as the frame (a full-height\n  // canvas) are left out, or the frame would keep growing.\n  const APPBLOCK_SIZE = String(function reportSize() {\n    const send = () => {try {const ih = innerHeight;let bottom = 0;for (const e of document.body ? document.body.querySelectorAll('*') : []) {const r = e.getBoundingClientRect();if (r.width && r.height && r.height < ih - 2) bottom = Math.max(bottom, r.bottom + scrollY);}parent.postMessage({type:'ab:size', height:Math.ceil(bottom) + 16}, '*');} catch (e) {}};\n    addEventListener('load', () => {send();setTimeout(send, 400);setTimeout(send, 1500);try {new ResizeObserver(send).observe(document.body);} catch (e) {}});\n  });\n  // What ChatGPT gives an AppBlock that a card binds its state to (<AppBlock bind={{…}}>): the\n  // current values in globalThis.__bindings, and globalThis.__effect(fn), which runs fn now and\n  // again whenever the values change. The card frame posts {type:'ab:bind', values, callbacks};\n  // a bound function is called back through {type:'ab:call'}. Outside a card nothing is posted\n  // and the app keeps its own defaults.\n  const APPBLOCK_BIND = String(function bindings() {\n    const effects = [];\n    globalThis.__bindings = {};\n    globalThis.__effect = fn => {\n      if (typeof fn !== 'function') return () => {};\n      effects.push(fn);try {fn();} catch (e) {console.error(e);}\n      return () => {const i = effects.indexOf(fn);if (i >= 0) effects.splice(i, 1);};\n    };\n    const call = name => (...args) => {let copy = [];try {copy = JSON.parse(JSON.stringify(args));} catch (e) {}parent.postMessage({type:'ab:call', name, args:copy}, '*');};\n    addEventListener('message', e => {\n      const d = e.data;if (e.source !== parent || parent === window || !d || d.type !== 'ab:bind') return;\n      const next = Object.assign({}, d.values);for (const name of d.callbacks || []) next[name] = call(name);\n      globalThis.__bindings = next;\n      for (const fn of effects.slice()) try {fn();} catch (err) {console.error(err);}\n    });\n    if (parent !== window) parent.postMessage({type:'ab:ready'}, '*');\n  });\n  function appBlockFrameHtml(block) {\n    const script = `<script>(${APPBLOCK_BIND})();(${APPBLOCK_SIZE})();<\/script>`, html = standaloneHtml(block);\n    return /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, m => m + script) : /<html[^>]*>/i.test(html) ? html.replace(/<html[^>]*>/i, m => m + script) : script + html;\n  }\n  const appBlockFrame = (block, invocationId) => `<iframe class=\"ab-frame\" title=\"${escapeHtml(block.title || t('dil.app'))}\"${invocationId ? ` data-invocation=\"${escapeHtml(invocationId)}\"` : ''} sandbox=\"allow-scripts allow-popups allow-popups-to-escape-sandbox\" allow=\"fullscreen\" srcdoc=\"${escapeHtml(appBlockFrameHtml(block))}\"></iframe>`;\n  // A card's bind prop, as evaluate keeps it in the HTML export:\n  // {name: {__appBlockBindEntry:'value', value:JSON text} | {__appBlockBindEntry:'callback', handler:n}}.\n  function bindingsOf(bind, handlers = []) {\n    const values = {}, callbacks = {};\n    for (const [name, entry] of Object.entries(bind && typeof bind === 'object' ? bind : {})) {\n      if (entry?.__appBlockBindEntry === 'callback') {if (typeof handlers[entry.handler] === 'function') callbacks[name] = handlers[entry.handler];}\n      else if (entry?.__appBlockBindEntry === 'value') {try {values[name] = entry.value === undefined ? undefined : JSON.parse(entry.value);} catch {}}\n      else if (typeof entry !== 'function') values[name] = entry;\n    }\n    return {values, callbacks};\n  }\n  // Applied for frames that post {type:'ab:size'}; a frame that keeps resizing stops after 30 tries.\n  function setFrameHeight(frame, height) {\n    const n = Number(frame.dataset.resizes || 0), next = Math.min(1600, Math.round(Number(height)));\n    if (!(next >= 60) || n > 30 || Math.abs(next - (parseFloat(frame.style.height) || frame.offsetHeight || 0)) < 4) return;\n    frame.dataset.resizes = String(n + 1);frame.style.height = `${next}px`;\n  }\n  function copyText(doc, text) {\n    const fallback = () => {const t = doc.createElement('textarea');t.value = text;t.style.cssText = 'position:fixed;opacity:0';doc.body.append(t);t.select();try {doc.execCommand('copy');} catch {}t.remove();};\n    try {doc.defaultView.navigator.clipboard.writeText(text).catch(fallback);} catch {fallback();}\n  }\n  // Runs inside a card frame of the HTML export: init = {frame, dil, card (index among the\n  // message's cards), images:{src: url}, blocks:{invocationId: block}}. The program runs again\n  // on every state change and the markup is patched in place. A state change is posted to the\n  // page ({type:'dil:state'}), which passes it to the message's other cards ({type:'dil:set'}).\n  function mountLive(init, doc, host) {\n    if (init.text) pageWords = init.text;\n    const win = doc.defaultView, store = new Map(), defaults = new Map();\n    const send = data => {try {host.postMessage(Object.assign({frame:init.frame}, data), '*');} catch {}};\n    const live = {handlers:[], refs:[], get:(key, value) => {defaults.set(key, value);return store.has(key) ? store.get(key) : value;},\n      set:(key, next) => {\n        const current = store.has(key) ? store.get(key) : defaults.get(key);let value;\n        try {value = typeof next === 'function' ? next(current) : next;} catch {return;}\n        if (Object.is(current, value)) return;\n        store.set(key, value);schedule();\n        let copy;try {copy = JSON.parse(JSON.stringify(value));} catch {return;}\n        send({type:'dil:state', key, value:copy});\n      },\n      genui:new Proxy({\n        copy:text => {copyText(doc, String(text ?? ''));toast(t('dil.copied'));},\n        // A button that would send a new message in ChatGPT says what it would have sent.\n        issueNewTurn:text => toast(t('dil.wouldSend', String(text ?? '').slice(0, 120))),\n        openUrl:url => {if (safeUrl(url)) win.open(safeUrl(url), '_blank', 'noopener');}\n      }, {get:(target, key) => key in target ? target[key] : (...args) => typeof args[0] === 'string' ? toast(t('dil.wouldRun', String(key))) : undefined})};\n    const toast = text => {const t = doc.createElement('div');t.className = 'dil-toast';t.setAttribute('role', 'status');t.textContent = text;doc.querySelectorAll('.dil-toast').forEach(n => n.remove());doc.body.append(t);win.setTimeout(() => t.remove(), 3000);};\n    const style = doc.createElement('style');style.textContent = `${cardCss()}\\n${LIVE_CSS}`;doc.head.append(style);\n    const root = doc.getElementById('root') || doc.body.appendChild(doc.createElement('div'));\n    const execute = (code, scope) => Function(...Object.keys(scope), code)(...Object.values(scope));\n    // Each render records what the card binds to its AppBlocks; the frames get the new values after it.\n    const binds = new Map(), posted = new WeakMap();\n    const opts = {live:true, image:src => init.images?.[src] || null, math:mathml, widget:(id, p) => {if (!init.blocks?.[id]) return null;binds.set(id, p?.bind);return appBlockFrame(init.blocks[id], id);}};\n    const appFrames = () => [...root.querySelectorAll('iframe.ab-frame[data-invocation]')];\n    function postBindings(only) {\n      for (const f of only ? [only] : appFrames()) {\n        const id = f.getAttribute('data-invocation');if (!binds.has(id)) continue;\n        const {values, callbacks} = bindingsOf(binds.get(id), live.handlers);let message;\n        try {message = {type:'ab:bind', values:JSON.parse(JSON.stringify(values)), callbacks:Object.keys(callbacks)};} catch {continue;}\n        const text = JSON.stringify(message);if (!only && posted.get(f) === text) continue;\n        posted.set(f, text);try {f.contentWindow?.postMessage(message, '*');} catch {}\n      }\n    }\n    // typing: the field typed into since the last drawing (see morph).\n    let queued = false, shown = false, typing = null;\n    const schedule = () => {if (!queued) {queued = true;Promise.resolve().then(render);}};\n    const size = () => send({type:'dil:size', height:Math.ceil(root.getBoundingClientRect().height)});\n    function render() {\n      queued = false;live.handlers.length = 0;\n      try {\n        const cards = segments(evaluate(init.dil, execute, {live})).filter(s => s.kind === 'card'), card = cards[init.card];\n        binds.clear();\n        morph(root, card ? `<div class=\"dil-root live\">${toHtml(card.tree, opts)}</div>` : '', typing);typing = null;\n        postBindings();\n        if (!shown) {shown = true;send({type:'dil:ready'});}\n        size();\n      } catch (e) {if (!shown) send({type:'dil:error', message:String(e?.message || e)});}\n    }\n    const fire = (el, value) => {const fn = live.handlers[Number(el.dataset.on)];if (typeof fn === 'function') try {fn(value);} catch {}};\n    const valueOf = el => {try {return JSON.parse(el?.dataset?.value ?? 'null');} catch {return null;}};\n    const submit = form => {const fn = live.handlers[Number(form?.dataset.form)];if (typeof fn === 'function') try {fn();} catch {}};\n    root.addEventListener('click', e => {\n      const sub = e.target.closest?.('button[data-submit]');\n      if (sub && !sub.disabled) submit(sub.closest('[data-form]'));\n      const el = e.target.closest?.('[data-on]');\n      if (!el || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || (e.target.closest('a') && el.contains(e.target.closest('a')))) return;\n      fire(el, el.hasAttribute('data-value') ? valueOf(el) : undefined);\n    });\n    // Typing that changes nothing the card shows (1. is still 1) draws nothing: then the mark goes at\n    // once, so the next drawing (a reset by Enter, say) is not taken for typing.\n    root.addEventListener('input', e => {const el = e.target;if (!el.dataset?.on || el.tagName === 'SELECT') return;typing = el;fire(el, el.type === 'range' ? Number(el.value) : el.value);if (!queued) typing = null;});\n    root.addEventListener('change', e => {const el = e.target;if (el.tagName === 'SELECT' && el.dataset.on) fire(el, valueOf(el.options[el.selectedIndex]));});\n    root.addEventListener('keydown', e => {if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-on][role]') && e.target.tagName === 'DIV') {e.preventDefault();e.target.click();}});\n    // Enter in a form's input submits it, as a browser does, unless its submit button is disabled.\n    root.addEventListener('keydown', e => {\n      const form = e.key === 'Enter' && !e.isComposing && e.target.tagName === 'INPUT' ? e.target.closest('[data-form]') : null;\n      if (!form) return;e.preventDefault();\n      const button = form.querySelector('button[data-submit]');if (!button?.disabled) submit(form);\n    });\n    win.addEventListener('message', e => {\n      const d = e.data;\n      if (d?.type === 'dil:set' && e.source === host) {store.set(d.key, d.value);schedule();}\n      else if (d?.type === 'ab:size') {const f = [...doc.querySelectorAll('iframe')].find(x => x.contentWindow === e.source);if (f) setFrameHeight(f, d.height);}\n      // An AppBlock that has just loaded asks for the card's values; one may call a bound function.\n      else if (d?.type === 'ab:ready' || d?.type === 'ab:call') {\n        const f = appFrames().find(x => x.contentWindow === e.source);if (!f) return;\n        if (d.type === 'ab:ready') return postBindings(f);\n        const fn = bindingsOf(binds.get(f.getAttribute('data-invocation')), live.handlers).callbacks[d.name];\n        if (typeof fn === 'function') try {fn(...(Array.isArray(d.args) ? d.args : []));} catch {}\n      }\n    });\n    if (win.ResizeObserver) new win.ResizeObserver(size).observe(root);\n    render();\n    return {render, store};\n  }\n  // A \"picture list\" card: every image sits alone in a row next to plain text (a title, a\n  // description, links, citations), separated at most by dividers. Such a card can be written\n  // as a Markdown table of thumbnail + text. Anything else (two images in a row, buttons,\n  // charts, inputs, icons, nested cards) returns null and the card stays a PNG.\n  // The loose form (used only for the HTML option) also takes what real picture lists look\n  // like: the list in a col or grid, each image in a box of its own (row > box > image), the\n  // text in a col (with rows of its own), and icons beside the text (left out, as in the\n  // Markdown). Text-only parts before the first picture row and after the last one (a heading,\n  // a badge, a caption) are kept as the list's header and footer ({md, html, htmlError}, set\n  // on the returned array); text between two picture rows still keeps the card a PNG.\n  const LIST_TEXT = new Set(['text','title','caption','bold','italic','strike','strikethrough','code','link','cite','badge','label','Fragment','box']);\n  const LOOSE_TEXT = new Set([...LIST_TEXT, 'icon', 'col', 'row']), LOOSE_CONTAINERS = new Set(['col','grid','grid-item']);\n  function pictureList(tree, {loose = false} = {}) {\n    const items = [], header = [], footer = [], textTypes = loose ? LOOSE_TEXT : LIST_TEXT;\n    const textOnly = n => n == null || n === false || typeof n !== 'object' ? true : Array.isArray(n) ? n.every(textOnly) : (textTypes.has(n.type) || (n.type === 'math' && !n.props?.block)) && (n.children || []).every(textOnly);\n    const blank = n => n == null || n === false || n === true || (typeof n === 'string' && !n.trim()) || n?.type === 'divider' || n?.type === 'spacer';\n    const imageOf = k => {\n      if (k?.type === 'image') return k;\n      if (!loose || k?.type !== 'box') return null;\n      const inner = (k.children || []).filter(c => !blank(c));\n      return inner.length === 1 && inner[0]?.type === 'image' ? inner[0] : null;\n    };\n    const visit = n => {\n      if (blank(n)) return true;\n      if (Array.isArray(n)) return n.every(visit);\n      if (loose && textOnly(n)) {\n        if (toMarkdown({type:'box', props:{}, children:[n]}).trim()) (items.length ? footer : header).push(n);\n        return true;\n      }\n      if (typeof n !== 'object') return false;\n      const kids = n.children || [], images = kids.map(imageOf).filter(Boolean);\n      if (n.type === 'row' && images.length === 1) {\n        if (footer.length) return false;\n        const rest = kids.filter(k => !imageOf(k));\n        if (!images[0].props?.src || !rest.every(textOnly)) return false;\n        // Loose lists read the text inside the card (a title is bold, not a heading), as the\n        // HTML shows it; the strict form keeps its existing Markdown.\n        const md = toMarkdown({type:loose ? 'box' : 'Fragment', props:{}, children:rest}).trim();\n        if (!md) return false;\n        let html = null, htmlError = null;\n        try { html = cardTextHtml(rest); } catch (e) { htmlError = e.message; }\n        items.push({src:images[0].props.src, alt:String(images[0].props.alt || ''), md, html, htmlError});\n        return true;\n      }\n      return (n.type === 'box' || n.type === 'card' || n.type === 'Fragment' || (loose && LOOSE_CONTAINERS.has(n.type))) && kids.every(visit);\n    };\n    const part = nodes => {\n      const md = nodes.length ? toMarkdown({type:'box', props:{}, children:nodes}).trim() : '';\n      if (!md) return null;\n      let html = null, htmlError = null;\n      try { html = cardTextHtml(nodes); } catch (e) { htmlError = e.message; }\n      return {md, html, htmlError};\n    };\n    // An unexpected tree must never break the card: it simply stays a PNG.\n    try {\n      if (!visit(tree) || !items.length) return null;\n      const head = part(header), foot = part(footer);\n      if (head) items.header = head;\n      if (foot) items.footer = foot;\n      return items;\n    } catch { return null; }\n  }\n  // The text beside one picture as HTML for the \"Markdown + HTML\" option, built from the card\n  // tree (not by re-reading its Markdown), with the structure toMarkdown gives it: blocks are\n  // separated by <br/>. Markdown viewers end an HTML block at a blank line, so the result never\n  // holds a line break at all: every kind of newline becomes <br/>, control characters go.\n  // Only the tags the validator allows are used (a strikethrough is <del>); a formula has no\n  // place in them and throws, so that card keeps the Markdown table.\n  const htmlText = t => String(t).replace(/\\r\\n?|[\\n\\u2028\\u2029]/g, '\\n')\n    .replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f\\ufffe\\uffff]/g, '').replace(/\\t/g, ' ')\n    .replace(/[&<>\"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;'})[c])\n    // Obsidian reads \"$…$\" as a formula even inside HTML.\n    .replace(/\\$/g, '&#36;').replace(/\\n/g, '<br/>');\n  function cardTextHtml(nodes) {\n    const href = u => /^https?:\\/\\//i.test(String(u ?? '')) ? htmlText(mdUrl(u)) : '';\n    function inline(node) {\n      if (node == null || node === false || node === true) return '';\n      if (typeof node !== 'object') return htmlText(node);\n      if (Array.isArray(node)) return node.map(inline).join('');\n      const p = node.props || {};\n      switch (node.type) {\n        case 'bold': return `<strong>${inline(node.children)}</strong>`;\n        case 'italic': return `<em>${inline(node.children)}</em>`;\n        case 'strike': case 'strikethrough': return `<del>${inline(node.children)}</del>`;\n        case 'math': throw Error(t('dil.hasMath'));\n        case 'code': return `<code>${htmlText(textOf(node.children))}</code>`;\n        case 'link': {const url = href(p.href || p.url), text = inline(node.children);return url ? `<a href=\"${url}\">${text || url}</a>` : text;}\n        case 'cite': {\n          if (p.file) return t('dil.fileCite', htmlText(p.file));\n          const items = Array.isArray(p.items) ? p.items : [];\n          return items.length ? t('dil.cite', `${items.map(i => {const url = href(i.url);return url ? `<a href=\"${url}\">${htmlText(i.label ?? '')}</a>` : htmlText(i.label ?? '');}).join(t('dil.sep'))}`) : '';\n        }\n        case 'badge': return t('dil.badge', inline(node.children).trim());\n        // No <u> here: CARD_HTML_TAGS keeps these cards to a few tags, so underline is plain text.\n        case 'date-picker': return t('dil.date', htmlText(dateText(p.value, p.placeholder)));\n        case 'icon': return '';\n        default: return isUnknown(node) ? [...words(node), inline(node.children)].filter(Boolean).join(' · ') : inline(node.children);\n      }\n    }\n    // A component this renderer does not know keeps its text props (see toMarkdown).\n    const words = node => {const {line, lists} = propParts(node.props, textOf(node.children));return [...line, ...lists.flat()].map(htmlText);};\n    function blocks(children, ui) {\n      const out = [];let run = [];\n      const flush = () => {const text = inline(run).replace(/^(?:\\s|<br\\/>)+|(?:\\s|<br\\/>)+$/g, '');if (text) out.push(text);run = [];};\n      for (const child of [].concat(children ?? [])) {\n        if (isInlineNode(child)) {run.push(child);continue;}\n        flush();const text = block(child, ui);if (text) out.push(text);\n      }\n      flush();\n      return out.join('<br/>');\n    }\n    function block(node, ui) {\n      if (node == null || node === false || node === true) return '';\n      if (typeof node !== 'object') return htmlText(node).trim();\n      if (Array.isArray(node)) return blocks(node, ui);\n      switch (node.type) {\n        case 'text': case 'caption': {const text = inline(node.children).trim();return node.props?.lineThrough && text ? `<del>${text}</del>` : text;}\n        case 'title': {const text = inline(node.children);return `<strong>${node.props?.lineThrough && text.trim() ? `<del>${text}</del>` : text}</strong>`;}\n        // As in toMarkdown: one-line parts side by side are joined with \" · \".\n        case 'row': {const parts = [].concat(node.children ?? []).map(c => isInlineNode(c) ? inline(c).trim() : block(c, true).trim()).filter(Boolean);return parts.join(parts.some(x => x.includes('<br/>')) ? '<br/>' : ' · ');}\n        default: {\n          if (!isUnknown(node)) return isInlineNode(node) ? inline(node) : blocks(node.children, ui || UI_CONTAINERS.has(node.type));\n          const head = words(node).join(' · '), body = blocks(node.children, ui);\n          return [head, body].filter(Boolean).join(head && body && !body.includes('<br/>') ? ' · ' : '<br/>');\n        }\n      }\n    }\n    return blocks(nodes, false);\n  }\n  // The plain text a reader sees for Markdown that toMarkdown wrote: escapes undone, emphasis,\n  // code and link markers dropped. Used to check that the HTML shows the same words.\n  function markdownText(md) {\n    const s = String(md).replace(/^#{1,6} /gm, '');let out = '';\n    for (let i = 0; i < s.length;) {\n      const c = s[i];\n      if (c === '\\\\' && /[!-/:-@[-`{-~]/.test(s[i + 1] || '')) {out += s[i + 1];i += 2;continue;}\n      if (c === '`') {\n        const run = s.slice(i).match(/^`+/)[0];let end = -1;\n        for (let j = s.indexOf(run, i + run.length); j >= 0; j = s.indexOf(run, j + 1)) if (s[j - 1] !== '`' && s[j + run.length] !== '`') {end = j;break;}\n        if (end < 0) {out += run;i += run.length;continue;}\n        let code = s.slice(i + run.length, end);if (/^ [\\s\\S]* $/.test(code) && code.trim()) code = code.slice(1, -1);\n        out += code;i = end + run.length;continue;\n      }\n      if (s.startsWith('**', i) || s.startsWith('~~', i)) {i += 2;continue;}\n      if (c === '*') {i++;continue;}\n      if (c === '[') {\n        let j = i + 1, depth = 1;\n        for (; j < s.length && depth; j++) {if (s[j] === '\\\\') {j++;continue;}if (s[j] === '[') depth++;else if (s[j] === ']') depth--;}\n        const close = s.indexOf(')', j);\n        if (!depth && s[j] === '(' && close > 0) {out += markdownText(s.slice(i + 1, j - 1));i = close + 1;continue;}\n      }\n      out += c;i++;\n    }\n    return out;\n  }\n  // Checks the HTML block written for a picture list before it goes into the note; returns\n  // the first problem found, or null. An HTML block that a Markdown viewer would cut short\n  // (a blank or indented line), that does not parse, that uses anything outside the short\n  // list of tags and attributes below, or whose words differ from the Markdown text is not used.\n  // With a header or footer (the Markdown of the text above or below the pictures), the first or\n  // last <div> inside the block holds it, and its words are checked too.\n  const CARD_HTML_TAGS = new Set(['div','a','img','strong','em','del','code','br']), CARD_HTML_ATTRS = new Set(['style','href','src','alt','width','height']);\n  function validateCardHtml(html, texts, Parser, {header = null, footer = null} = {}) {\n    const block = String(html);\n    if (!/^<div[\\s>]/.test(block)) return t('dil.v.noDiv');\n    if (/[\\r\\u0000]/.test(block)) return t('dil.v.cr');\n    const lines = block.split('\\n');\n    if (lines.some(l => !l.trim())) return t('dil.v.blank');\n    if (lines.some(l => /^( {4}|\\t)/.test(l))) return t('dil.v.indent');\n    const doc = new Parser().parseFromString(`<div xmlns=\"http://www.w3.org/1999/xhtml\">${block}</div>`, 'application/xml');\n    if (doc.getElementsByTagName('parsererror').length) return t('dil.v.xhtml');\n    for (const el of doc.getElementsByTagName('*')) {\n      if (!CARD_HTML_TAGS.has(el.localName)) return t('dil.v.tag', el.localName);\n      for (const a of el.attributes) if (!CARD_HTML_ATTRS.has(a.name) && !(el === doc.documentElement && a.name === 'xmlns')) return t('dil.v.attr', a.name);\n    }\n    const rows = [...doc.documentElement.children[0]?.children || []];\n    // Spacing and control characters (which the HTML drops) do not count.\n    const squash = t => t.replace(/[\\s\\x00-\\x1f\\x7f\\ufffd\\ufffe\\uffff]+/g, '');\n    for (const [md, el, where] of [[header, header != null && rows.shift(), 'Above'], [footer, footer != null && rows.pop(), 'Below']]) {\n      if (md == null) continue;\n      if (!el || el.getElementsByTagName('img').length) return t(`dil.v.noText${where}`);\n      if (squash(el.textContent) !== squash(markdownText(md))) return t(`dil.v.mismatch${where}`);\n    }\n    if (rows.length !== texts.length) return t('dil.v.rows', rows.length, texts.length);\n    for (let k = 0; k < rows.length; k++) {\n      const shown = rows[k].lastElementChild?.textContent ?? '';\n      if (squash(shown) !== squash(markdownText(texts[k]))) return t('dil.v.item', k + 1);\n    }\n    return null;\n  }\n  // Attaches downloaded pictures ({url: data URL}) to image nodes for drawing; src stays the URL.\n  function withImages(tree, images) {\n    if (!images || typeof images !== 'object') return tree;\n    const walk = node => {\n      if (!node || typeof node !== 'object') return node;\n      if (Array.isArray(node)) return node.map(walk);\n      const data = node.type === 'image' && typeof images[node.props?.src] === 'string' ? images[node.props.src] : null;\n      return {...node, props:data ? {...node.props, data} : node.props, children:(node.children || []).map(walk)};\n    };\n    return walk(tree);\n  }\n  // Browser only (sandbox page): lays the card out offscreen and rasterizes it\n  // through an SVG foreignObject. The ChatGPT page is never scrolled or captured.\n  async function snapshotPng(tree, doc, {scale = 2, waitFonts = true} = {}) {\n    const now = () => doc.defaultView.performance.now(), started = now();\n    const html = `<div class=\"dil-root\">${toHtml(tree)}</div>`;\n    const host = doc.createElement('div');\n    host.style.cssText = 'position:absolute;left:0;top:0;width:720px';\n    host.innerHTML = `<style>${cardCss()}</style>${html}`;\n    doc.body.append(host);\n    try {\n      if (waitFonts) await doc.fonts?.ready;\n      // Whole images take their own height, known only once they have loaded.\n      await Promise.all([...host.querySelectorAll('img.img-whole')].map(img => img.complete ? null : new Promise(resolve => {img.onload = img.onerror = resolve;})));\n      // Lay out at ChatGPT's column width (so width=\"100%\" stays wide), then\n      // crop the empty space right of narrower cards such as maxWidth=\"260px\".\n      const rootNode = host.querySelector('.dil-root'), rect = rootNode.getBoundingClientRect();\n      const right = Math.max(0, ...[...rootNode.children].map(child => child.getBoundingClientRect().right - rect.left));\n      // A background tab may not lay the frame out at all; never emit a blank image.\n      if (!(rect.width > 0 && rect.height > 0)) throw Error(t('dil.e.layout'));\n      const width = Math.min(Math.ceil(rect.width), Math.ceil(right) + 10), height = Math.ceil(rect.height);\n      const laidOut = now();\n      const svg = `<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width}\" height=\"${height}\"><foreignObject x=\"0\" y=\"0\" width=\"${width}\" height=\"${height}\"><div xmlns=\"http://www.w3.org/1999/xhtml\"><style>${cardCss()}</style>${html}</div></foreignObject></svg>`;\n      // onload rather than image.decode(): decode() waits for a rendering\n      // opportunity, which an embedded frame on a busy page may not get soon.\n      const image = new doc.defaultView.Image();\n      await new Promise((resolve, reject) => {\n        image.onload = resolve;image.onerror = () => reject(Error(t('dil.e.svg')));\n        image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;\n      });\n      const decoded = now();\n      const canvas = doc.createElement('canvas');\n      canvas.width = width * scale;canvas.height = height * scale;\n      const ctx = canvas.getContext('2d');\n      ctx.scale(scale, scale);ctx.fillStyle = '#fff';ctx.fillRect(0, 0, width, height);ctx.drawImage(image, 0, 0);\n      const drawn = now();\n      // Synchronous encode: canvas.toBlob() waits for browser idle time, which a\n      // busy page such as chatgpt.com rarely gives (seen: several seconds).\n      const base64 = canvas.toDataURL('image/png').split(',')[1] || '';\n      if (!base64) throw Error(t('dil.e.image'));\n      const binary = doc.defaultView.atob(base64), bytes = new Uint8Array(binary.length);\n      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);\n      const png = bytes.buffer, done = now(), round = Math.round;\n      return {png, width, height, layoutMs:round(laidOut - started), rasterMs:round(done - laidOut), decodeMs:round(decoded - laidOut), drawMs:round(drawn - decoded), encodeMs:round(done - drawn)};\n    } finally {host.remove();}\n  }\n  // AppBlocks are stored as content_references and linked from the program by\n  // invocation id -> clientDefinedWidgets[id].refIndex.\n  function appBlocks(dil, contentReferences) {\n    const refs = Array.isArray(contentReferences) ? contentReferences : [];\n    return Object.entries(dil?.clientDefinedWidgets || {}).map(([invocationId, widget]) => {\n      const data = refs[widget?.refIndex]?.data;\n      if (!data || data.widget_type !== 'app_block' || typeof data.content !== 'string') return null;\n      return {invocationId, id:String(data.app_block_id || invocationId), title:data.title || t('dil.app'), language:data.language, content:data.content};\n    }).filter(Boolean);\n  }\n  const escapeHtml = text => String(text).replace(/[&<>\"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;'})[c]);\n  // AppBlocks are written against ChatGPT's Tailwind utilities; outside ChatGPT a\n  // small subset of the common ones keeps their layout and spacing.\n  const TAILWIND_LITE = (() => {\n    const rem = n => `${n / 4}rem`, out = [];\n    const esc = s => s.replace(/[./:]/g, c => `\\\\${c}`);\n    const rule = (cls, css) => out.push(`.${esc(cls)}{${css}}`);\n    for (const n of [0, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12]) {\n      const k = String(n);\n      rule(`gap-${k}`, `gap:${rem(n)}`);rule(`gap-x-${k}`, `column-gap:${rem(n)}`);rule(`gap-y-${k}`, `row-gap:${rem(n)}`);\n      for (const [p, props] of [['p', ['padding']], ['px', ['padding-left', 'padding-right']], ['py', ['padding-top', 'padding-bottom']], ['pt', ['padding-top']], ['pb', ['padding-bottom']], ['pl', ['padding-left']], ['pr', ['padding-right']], ['m', ['margin']], ['mx', ['margin-left', 'margin-right']], ['my', ['margin-top', 'margin-bottom']], ['mt', ['margin-top']], ['mb', ['margin-bottom']], ['ml', ['margin-left']], ['mr', ['margin-right']]]) rule(`${p}-${k}`, props.map(x => `${x}:${rem(n)}`).join(';'));\n      rule(`space-y-${k}`, `display:block`);out.push(`.${esc(`space-y-${k}`)}>*+*{margin-top:${rem(n)}}`);out.push(`.${esc(`space-x-${k}`)}>*+*{margin-left:${rem(n)}}`);\n      rule(`w-${k}`, `width:${rem(n)}`);rule(`h-${k}`, `height:${rem(n)}`);\n    }\n    for (let n = 1; n <= 12; n++) {rule(`grid-cols-${n}`, `grid-template-columns:repeat(${n},minmax(0,1fr))`);rule(`col-span-${n}`, `grid-column:span ${n}/span ${n}`);}\n    const sizes = {xs:['.75rem', '1rem'], sm:['.875rem', '1.25rem'], base:['1rem', '1.5rem'], lg:['1.125rem', '1.75rem'], xl:['1.25rem', '1.75rem'], '2xl':['1.5rem', '2rem'], '3xl':['1.875rem', '2.25rem']};\n    for (const [k, [f, l]] of Object.entries(sizes)) rule(`text-${k}`, `font-size:${f};line-height:${l}`);\n    const gray = {50:'#f9fafb', 100:'#f3f4f6', 200:'#e5e7eb', 300:'#d1d5db', 400:'#9ca3af', 500:'#6b7280', 600:'#4b5563', 700:'#374151', 800:'#1f2937', 900:'#111827'};\n    for (const [k, v] of Object.entries(gray)) for (const c of ['gray', 'slate', 'zinc', 'neutral']) {rule(`text-${c}-${k}`, `color:${v}`);rule(`bg-${c}-${k}`, `background-color:${v}`);rule(`border-${c}-${k}`, `border-color:${v}`);}\n    const radius = {'':'.25rem', sm:'.125rem', md:'.375rem', lg:'.5rem', xl:'.75rem', '2xl':'1rem', '3xl':'1.5rem', full:'9999px', none:'0'};\n    for (const [k, v] of Object.entries(radius)) rule(k ? `rounded-${k}` : 'rounded', `border-radius:${v}`);\n    const fixed = {flex:'display:flex', 'inline-flex':'display:inline-flex', grid:'display:grid', block:'display:block', 'inline-block':'display:inline-block', hidden:'display:none', 'flex-col':'flex-direction:column', 'flex-row':'flex-direction:row', 'flex-wrap':'flex-wrap:wrap', 'flex-1':'flex:1 1 0%', 'flex-none':'flex:none', 'shrink-0':'flex-shrink:0', grow:'flex-grow:1',\n      'items-center':'align-items:center', 'items-start':'align-items:flex-start', 'items-end':'align-items:flex-end', 'items-baseline':'align-items:baseline', 'items-stretch':'align-items:stretch', 'justify-center':'justify-content:center', 'justify-between':'justify-content:space-between', 'justify-start':'justify-content:flex-start', 'justify-end':'justify-content:flex-end', 'justify-around':'justify-content:space-around',\n      'w-full':'width:100%', 'h-full':'height:100%', 'w-auto':'width:auto', 'h-auto':'height:auto', 'min-w-0':'min-width:0', 'max-w-full':'max-width:100%', relative:'position:relative', absolute:'position:absolute', fixed:'position:fixed', 'inset-0':'inset:0', 'top-0':'top:0', 'left-0':'left:0', 'right-0':'right:0', 'bottom-0':'bottom:0',\n      'overflow-hidden':'overflow:hidden', 'overflow-auto':'overflow:auto', 'pointer-events-none':'pointer-events:none', 'select-none':'user-select:none', 'cursor-pointer':'cursor:pointer', 'text-center':'text-align:center', 'text-left':'text-align:left', 'text-right':'text-align:right', truncate:'overflow:hidden;text-overflow:ellipsis;white-space:nowrap', 'whitespace-nowrap':'white-space:nowrap', 'tabular-nums':'font-variant-numeric:tabular-nums',\n      'font-normal':'font-weight:400', 'font-medium':'font-weight:500', 'font-semibold':'font-weight:600', 'font-bold':'font-weight:700', 'font-mono':'font-family:ui-monospace,Consolas,monospace', 'leading-tight':'line-height:1.25', 'leading-none':'line-height:1', uppercase:'text-transform:uppercase', 'tracking-wide':'letter-spacing:.025em',\n      border:'border:1px solid #e5e7eb', 'border-0':'border-width:0', 'border-2':'border:2px solid #e5e7eb', 'border-t':'border-top:1px solid #e5e7eb', 'border-b':'border-bottom:1px solid #e5e7eb', 'border-black/10':'border-color:rgba(0,0,0,.1)', 'border-black/5':'border-color:rgba(0,0,0,.05)',\n      'bg-white':'background-color:#fff', 'bg-black':'background-color:#000', 'bg-transparent':'background-color:transparent', 'text-white':'color:#fff', 'text-black':'color:#000', shadow:'box-shadow:0 1px 3px rgba(0,0,0,.1),0 1px 2px rgba(0,0,0,.06)', 'shadow-sm':'box-shadow:0 1px 2px rgba(0,0,0,.05)', 'opacity-50':'opacity:.5', 'opacity-60':'opacity:.6', 'opacity-70':'opacity:.7', 'opacity-80':'opacity:.8'};\n    for (const [k, v] of Object.entries(fixed)) rule(k, v);\n    // ChatGPT supplies --viz-* colors to AppBlocks; light-theme approximations (an app's own values win).\n    const viz = `--viz-text:#0d0d0d;--viz-sub:#5d5d5d;--viz-muted:#8f8f8f;--viz-border:rgba(13,13,13,.15);--viz-card:#fff;--viz-bg:#fff;--viz-accent:#3a83f7;--viz-accent-bg:#e8f1fe;${PALETTE.map((c, i) => `--viz-series-${i + 1}:${c}`).join(';')}`;\n    return `:root{${viz}}*,::before,::after{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,\"Segoe UI\",\"PingFang SC\",\"Microsoft YaHei\",sans-serif;color:#0d0d0d}${out.join('')}`;\n  })();\n  function standaloneHtml(block) {\n    const style = `<style data-exporter=\"tailwind-lite\">${TAILWIND_LITE}</style>`;\n    if (/<html[\\s>]/i.test(block.content)) return /<head[^>]*>/i.test(block.content) ? block.content.replace(/<head[^>]*>/i, m => m + style) : block.content;\n    return `<!doctype html>\\n<html lang=\"zh\">\\n<head>\\n<meta charset=\"utf-8\">\\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\\n<title>${escapeHtml(block.title)}</title>\\n${style}\\n</head>\\n<body>\\n${block.content}\\n</body>\\n</html>\\n`;\n  }\n  // AppBlock preview: runs inside the AppBlock's own frame before its scripts.\n  // WebGL keeps its frames readable; after a short wait the page is drawn into a\n  // PNG (canvases swapped for their pixels) and posted to the parent with a nonce.\n  const APPBLOCK_CAPTURE = String(function capture(nonce, wait, maxWidth, maxHeight) {\n    const getContext = HTMLCanvasElement.prototype.getContext;\n    HTMLCanvasElement.prototype.getContext = function(type, options) {\n      return getContext.call(this, type, /webgl/i.test(String(type)) ? Object.assign({}, options, {preserveDrawingBuffer:true}) : options);\n    };\n    const send = data => parent.postMessage(Object.assign({nonce}, data), '*');\n    // Two animation frames let WebGL finish drawing; a timeout covers throttled frames.\n    const frames = () => new Promise(done => {const t = setTimeout(done, 300);requestAnimationFrame(() => requestAnimationFrame(() => {clearTimeout(t);done();}));});\n    addEventListener('load', () => setTimeout(async () => {\n      try {\n        await frames();\n        // Crop to where the content ends, not to the frame: full-height elements would otherwise pad the image.\n        const doc = document.documentElement, bottom = Math.max(0, ...[...document.body.querySelectorAll('*')].map(e => {const r = e.getBoundingClientRect();return r.width && r.height ? r.bottom : 0;}));\n        const width = Math.min(maxWidth, Math.max(320, doc.scrollWidth)), height = Math.min(maxHeight, Math.max(40, Math.ceil(bottom) + 8));\n        const live = [...document.querySelectorAll('canvas')].map(c => {let url = null;try {url = c.toDataURL('image/png');} catch {}const r = c.getBoundingClientRect();return {url:url && url.length > 30 ? url : null, w:r.width || c.width, h:r.height || c.height};});\n        const clone = document.body.cloneNode(true);\n        clone.querySelectorAll('script').forEach(s => s.remove());\n        // Canvases become images of their pixels; one that cannot be read keeps its box, empty.\n        [...clone.querySelectorAll('canvas')].forEach((c, i) => {const img = document.createElement(live[i]?.url ? 'img' : 'div');if (live[i]?.url) img.setAttribute('src', live[i].url);img.setAttribute('style', `${c.getAttribute('style') || ''};display:block;width:${live[i]?.w}px;height:${live[i]?.h}px`);c.replaceWith(img);});\n        const fields = [...document.querySelectorAll('input,textarea,select')], copies = [...clone.querySelectorAll('input,textarea,select')];\n        copies.forEach((el, i) => {const o = fields[i];if (!o) return;if (o.type === 'checkbox' || o.type === 'radio') o.checked ? el.setAttribute('checked', '') : el.removeAttribute('checked');else if (el.tagName === 'TEXTAREA') el.textContent = o.value;else if (el.tagName !== 'SELECT') el.setAttribute('value', o.value);});\n        const css = [...document.querySelectorAll('style')].map(s => s.textContent).join('\\n').replace(/(^|[\\s,}])html(?=[\\s,{.:#[])/g, '$1.ab-html').replace(/(^|[\\s,}])body(?=[\\s,{.:#[])/g, '$1.ab-body');\n        const bg = getComputedStyle(document.body).backgroundColor, body = new XMLSerializer().serializeToString(clone).replace(/^<body/, '<div').replace(/<\\/body>$/, '</div>');\n        const svg = `<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width}\" height=\"${height}\"><foreignObject width=\"100%\" height=\"100%\"><div xmlns=\"http://www.w3.org/1999/xhtml\" class=\"ab-html\" style=\"width:${width}px;font-family:system-ui,sans-serif\"><style>${css.replace(/<\\/style/gi, '')}</style>${body.replace(/^<div/, '<div class=\"ab-body\"')}</div></foreignObject></svg>`;\n        const image = new Image();\n        await new Promise((ok, no) => {image.onload = ok;image.onerror = () => no(Error(t('dil.e.previewSvg')));image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;});\n        const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');\n        canvas.width = width * 2;canvas.height = height * 2;ctx.scale(2, 2);ctx.fillStyle = bg && bg !== 'rgba(0, 0, 0, 0)' ? bg : '#fff';ctx.fillRect(0, 0, width, height);ctx.drawImage(image, 0, 0);\n        send({png:canvas.toDataURL('image/png'), width, height});\n      } catch (e) {send({error:String(e && e.message || e)});}\n    }, wait));\n  });\n  // The AppBlock page with the capture script placed before any of its own scripts.\n  function appBlockCaptureHtml(block, nonce, {wait = 900, maxWidth = 700, maxHeight = 1400} = {}) {\n    const script = `<script>(${APPBLOCK_CAPTURE})(${JSON.stringify(nonce)},${Number(wait)},${Number(maxWidth)},${Number(maxHeight)});<\/script>`;\n    const html = standaloneHtml(block);\n    return /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, m => m + script) : script + html;\n  }\n  // Sandbox side: renders the AppBlock in a nested sandboxed frame and returns its PNG.\n  function appBlockPreview(block, doc, {timeout = 5000, wait = 900, frameHeight = 480} = {}) {\n    const view = doc.defaultView, nonce = `ab-${Math.random().toString(36).slice(2)}`;\n    const frame = doc.createElement('iframe');\n    frame.setAttribute('sandbox', 'allow-scripts');\n    frame.style.cssText = `position:absolute;left:0;top:0;width:700px;height:${Number(frameHeight)}px;border:0`;\n    return new Promise((resolve, reject) => {\n      const finish = (fn, value) => {view.removeEventListener('message', onMessage);clearTimeout(timer);frame.remove();fn(value);};\n      const onMessage = event => {if (event.source !== frame.contentWindow || event.data?.nonce !== nonce) return;event.data.error ? finish(reject, Error(event.data.error)) : finish(resolve, event.data);};\n      const timer = setTimeout(() => finish(reject, Error(t('dil.e.previewTimeout'))), timeout);\n      view.addEventListener('message', onMessage);\n      frame.srcdoc = appBlockCaptureHtml(block, nonce, {wait});\n      doc.body.append(frame);\n    }).then(({png, width, height}) => {\n      const binary = view.atob(String(png).split(',')[1] || ''), bytes = new Uint8Array(binary.length);\n      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);\n      if (!bytes.length) throw Error(t('dil.e.previewEmpty'));\n      return {png:bytes.buffer, width, height};\n    });\n  }\n  // Content-script side: evaluates through the sandbox page over a private port.\n  function sandboxClient(doc, src, {timeout = 8000} = {}) {\n    const frame = doc.createElement('iframe'), created = performance.now(), stats = {loadMs:null};\n    // Full size and inside the viewport, but transparent and click-through: cards\n    // need real layout, and Chrome throttles animation frames of cross-origin\n    // frames placed off screen, which left WebGL AppBlocks undrawn.\n    frame.src = src;frame.dataset.archiveOwned = 'dil-sandbox';frame.setAttribute('aria-hidden', 'true');frame.tabIndex = -1;\n    frame.style.cssText = 'position:fixed;left:0;top:0;width:760px;height:600px;border:0;opacity:0;pointer-events:none;z-index:-1';\n    // Puts the frame in the page and waits for its page to load. Called again when the frame was\n    // taken out while an export was drawing (ChatGPT re-rendering as it settles after a navigation\n    // did this: the rest of the cards fell back to plain text, \"reading 'postMessage'\" of null).\n    let closed = false, attached = 0;\n    const attach = () => {\n      const loaded = new Promise((resolve, reject) => {\n        frame.addEventListener('load', () => {stats.loadMs ??= Math.round(performance.now() - created);resolve();}, {once:true});\n        setTimeout(() => reject(Error(t('dil.e.sandbox'))), timeout);\n      });\n      loaded.catch(noop);attached++;\n      doc.documentElement.append(frame);\n      return loaded;\n    };\n    let ready = attach();\n    // Waits until the frame is in the page with its page loaded, putting it back if it was removed.\n    const usable = async () => {\n      for (;;) {\n        if (closed) throw Error(t('dil.e.sandbox'));\n        if (!frame.isConnected || !frame.contentWindow) {stats.reattached = (stats.reattached || 0) + 1;ready = attach();}\n        const waitingFor = ready;await waitingFor;\n        if (waitingFor === ready && frame.isConnected && frame.contentWindow) return;\n      }\n    };\n    // A request whose frame was replaced before it answered is sent once more.\n    const request = async (type, dil, extra = {}) => {\n      await usable();\n      const round = attached;\n      try {return await send(type, dil, extra);}\n      catch (e) {if (closed || attached === round && frame.isConnected) throw e;await usable();return send(type, dil, extra);}\n    };\n    const send = (type, dil, extra) => {\n      if (!frame.contentWindow) return Promise.reject(Error(t('dil.e.sandbox')));\n      return new Promise((resolve, reject) => {\n        const channel = new MessageChannel(), timer = setTimeout(() => {channel.port1.close();reject(Error(t('dil.e.timeout')));}, timeout);\n        channel.port1.onmessage = event => {clearTimeout(timer);channel.port1.close();event.data?.error ? reject(Error(event.data.error)) : resolve(event.data);};\n        frame.contentWindow.postMessage({type, ...extra, locale:root.ChatExportI18n?.locale, dil:dil && {code:dil.code, constants:dil.constants, appData:dil.appData, requiredComponents:dil.requiredComponents, clientDefinedWidgets:dil.clientDefinedWidgets, contentReferences:dil.contentReferences, images:dil.images}}, '*', [channel.port2]);\n      });\n    };\n    const evaluateRemote = async dil => (await request('dil:evaluate', dil)).tree;\n    // Returns {segments:[{kind:'md',tree} | {kind:'card',tree,png,width,height}], timings}.\n    evaluateRemote.snapshot = dil => request('dil:snapshot', dil);\n    // Loads fonts and draws a tiny card once, while the conversation is still being read.\n    evaluateRemote.warmup = () => request('dil:warmup', null);\n    // Returns {png, width, height} for one AppBlock, drawn after it has run briefly.\n    evaluateRemote.appblock = block => request('appblock:preview', null, {block:{id:block.id, title:block.title, content:block.content}});\n    evaluateRemote.stats = stats;\n    evaluateRemote.close = () => {closed = true;frame.remove();};\n    return evaluateRemote;\n  }\n  const api = {evaluate, rescued, stateVariants, toMarkdown, tidyMarkdown,segments, isLearningViz, learningVizMarkdown, toHtml, texHtml, unknownComponents, get CARD_CSS() {return cardCss();}, pageText, withImages, pictureList, validateCardHtml, markdownText, snapshotPng, appBlocks, standaloneHtml, appBlockCaptureHtml, appBlockPreview, sandboxClient,\n    // HTML export: live cards, formulas, AppBlock frames, map places, and this file's own source\n    // (run again inside every card frame of the exported page).\n    LIVE_CSS, mathml, mountLive, morph, appBlockFrame, appBlockFrameHtml, setFrameHeight, copyText, placeOf, source:() => `(${dilRenderModule})(globalThis);`};\n  root.ChatExportDilRender = api;\n  if (typeof module !== 'undefined') module.exports = api;\n})(globalThis);\n";
-	var document_js_default = "(() => {\n    const source = document.getElementById('interactive-card-frame').content.textContent\n    function renderReply(reply) {\n        const program = JSON.parse(reply.querySelector('template').content.textContent)\n        const fallback = reply.querySelector('.ce-rendered-fallback')\n        const status = reply.querySelector('[role=\"status\"]')\n        const frame = document.createElement('iframe')\n        frame.title = reply.dataset.cardTitle\n        frame.setAttribute('sandbox', 'allow-scripts allow-popups allow-popups-to-escape-sandbox')\n        frame.style.height = '1px'\n        frame.style.visibility = 'hidden'\n        const listener = new AbortController()\n        let timeout\n        const fail = () => {\n            frame.remove()\n            listener.abort()\n            clearTimeout(timeout)\n            fallback.hidden = false\n            status.hidden = false\n        }\n        timeout = setTimeout(fail, 5000)\n        window.addEventListener('message', (event) => {\n            if (event.source !== frame.contentWindow) return\n            if (event.data?.type === 'card-failed') fail()\n            if (event.data?.type === 'card-height' && Number.isFinite(event.data.height) && event.data.height > 0) {\n                clearTimeout(timeout)\n                frame.style.height = `${Math.min(event.data.height + 4, 100_000)}px`\n                frame.style.visibility = ''\n                fallback.hidden = true\n            }\n        }, { signal: listener.signal })\n        frame.addEventListener('load', () => frame.contentWindow?.postMessage({ type: 'open-card', program }, '*'), { once: true })\n        frame.srcdoc = source\n        reply.append(frame)\n    }\n\n    // Load replies near the reader without launching every worker in a long chat at once.\n    const visible = new IntersectionObserver((entries) => {\n        for (const entry of entries) {\n            if (!entry.isIntersecting) continue\n            visible.unobserve(entry.target)\n            renderReply(entry.target)\n        }\n    }, { rootMargin: '600px 0px' })\n    for (const reply of document.querySelectorAll('.ce-rendered-reply')) visible.observe(reply)\n})()\n";
-	var frame_js_default = "(() => {\n    const renderer = window.ChatExportDilRender\n    const root = document.getElementById('cards')\n    const code = document.getElementById('worker-code').content.textContent\n    const workerUrl = URL.createObjectURL(new Blob([renderer.source(), '\\n', code], { type: 'text/javascript' }))\n    const worker = new Worker(workerUrl)\n    URL.revokeObjectURL(workerUrl)\n    const style = document.createElement('style')\n    style.textContent = `${renderer.CARD_CSS}${renderer.LIVE_CSS}\n        .dil-root.live { display: flow-root; }\n        .dil-root.live > * { margin-block: 0 0.75rem; }\n        .dil-root.live > :last-child { margin-block-end: 0; }\n        [data-theme=\"dark\"] .dil-root { color: #ececec; }\n        [data-theme=\"dark\"] .card { background-color: #303030; border-color: #585858; }\n        [data-theme=\"dark\"] .caption, [data-theme=\"dark\"] .c-secondary { color: #b4b4b4; }\n        [data-theme=\"dark\"] .link, [data-theme=\"dark\"] .cite { color: #c7c7c7; }\n        [data-theme=\"dark\"] :is(.codeblk, .img-ph) { color: #ececec; background-color: #303030; }\n        [data-theme=\"dark\"] :is(.seg-opt, .cb-live, .rb-live) { color: #ececec; }\n        [data-theme=\"dark\"] :is(.seg-opt.on, .select-input, .input) { color: #0d0d0d; }\n    `\n    document.head.append(style)\n\n    const tags = new Set('div span p h1 h2 h3 h4 h5 h6 button input select option textarea label strong em b i u s code pre hr br details summary table caption thead tbody tr th td ol ul li blockquote mark img a svg g path rect circle ellipse line polyline polygon text tspan title desc defs clipPath mask pattern linearGradient radialGradient stop use math semantics mrow annotation mi mn mo mtext mspace mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd'.split(' '))\n    const attributes = new Set('class style title alt role type disabled checked selected value placeholder min max step tabindex colspan rowspan data-on data-value data-form data-submit data-fill viewBox preserveAspectRatio x y x1 y1 x2 y2 width height rx ry cx cy r points d fill stroke stroke-width stroke-linecap stroke-linejoin fill-rule fill-opacity stroke-opacity opacity transform text-anchor dominant-baseline font-size offset stop-color stop-opacity clip-path mask id encoding display'.split(' '))\n    const localResource = /^url\\(#[\\w-]+\\)$/\n    const raster = /^data:image\\/(?:png|jpeg|gif|webp|avif);base64,[\\w+/=]+$/i\n\n    // Worker output is untrusted even though the renderer normally escapes model text.\n    function safeMarkup(html) {\n        const template = document.createElement('template')\n        template.innerHTML = html\n        for (const element of template.content.querySelectorAll('*')) {\n            if (!tags.has(element.localName)) {\n                element.remove()\n                continue\n            }\n            for (const { name, value } of [...element.attributes]) {\n                if (name.startsWith('aria-')) continue\n                if (name === 'href' && element.localName === 'a' && /^(?:https?:\\/\\/|mailto:)/i.test(value)) continue\n                if (name === 'src' && element.localName === 'img' && raster.test(value)) continue\n                if ((name === 'href' || name === 'xlink:href') && element.localName === 'use' && /^#[\\w-]+$/.test(value)) continue\n                if (!attributes.has(name) || (/url\\s*\\(|image-set\\s*\\(|\\\\/i.test(value) && !localResource.test(value))) element.removeAttribute(name)\n            }\n            if (element.localName === 'a' && element.hasAttribute('href')) {\n                element.target = '_blank'\n                element.rel = 'noopener noreferrer'\n            }\n        }\n        return template.innerHTML\n    }\n\n    let request = 0\n    let pending = 0\n    let timeout\n    let stopped = false\n    let typing = null\n    const size = () => parent.postMessage({ type: 'card-height', height: Math.ceil(root.getBoundingClientRect().height) }, '*')\n    const fail = () => {\n        if (stopped) return\n        stopped = true\n        clearTimeout(timeout)\n        worker.terminate()\n        parent.postMessage({ type: 'card-failed' }, '*')\n    }\n    const run = (data) => {\n        if (stopped) return\n        if (request === pending) timeout = setTimeout(fail, 3000)\n        worker.postMessage({ ...data, request: ++request })\n    }\n    worker.addEventListener('error', fail)\n    worker.addEventListener('message', ({ data }) => {\n        if (stopped || data?.request !== request) return\n        if (data.failed || typeof data.html !== 'string' || !data.html || data.html.length > 1_000_000) return fail()\n        pending = request\n        clearTimeout(timeout)\n        renderer.morph(root, safeMarkup(data.html), typing)\n        typing = null\n        size()\n    })\n    window.addEventListener('message', ({ source, data }) => {\n        if (source === parent && data?.type === 'open-card' && request === 0) run({ program: data.program })\n    })\n    new ResizeObserver(() => {\n        if (pending > 0) size()\n    }).observe(root)\n\n    const sendEvent = (index, value) => {\n        if (/^\\d+$/.test(index ?? '')) run({ handler: Number(index), value })\n    }\n    const fire = (control, rawValue) => {\n        const value = rawValue === undefined ? undefined : JSON.parse(rawValue)\n        sendEvent(control.dataset.on, value)\n    }\n    root.addEventListener('click', (event) => {\n        const button = event.target.closest('[data-submit]')\n        if (button && !button.disabled) sendEvent(button.closest('[data-form]')?.dataset.form)\n        const control = event.target.closest('[data-on]')\n        if (control && !control.matches('input, select, textarea, :disabled')) fire(control, control.dataset.value)\n    })\n    root.addEventListener('input', ({ target }) => {\n        if (target.matches('input, textarea') && target.hasAttribute('data-on')) {\n            typing = target\n            sendEvent(target.dataset.on, target.type === 'range' ? Number(target.value) : target.value)\n        }\n    })\n    root.addEventListener('change', ({ target }) => {\n        if (target.matches('select[data-on]')) fire(target, target.options[target.selectedIndex]?.dataset.value)\n    })\n    root.addEventListener('keydown', (event) => {\n        if (['Enter', ' '].includes(event.key) && event.target.matches('div[data-on][role]')) {\n            event.preventDefault()\n            event.target.click()\n        }\n        if (event.key === 'Enter' && !event.isComposing && event.target.matches('input[data-on]')) {\n            const form = event.target.closest('[data-form]')\n            if (form && !form.querySelector('[data-submit]')?.disabled) sendEvent(form.dataset.form)\n        }\n    })\n})()\n";
-	var page_js_default = "\n        function toggleDarkMode(mode) {\n            const html = document.querySelector('html');\n            const isDarkMode = html.getAttribute('data-theme') === 'dark';\n            const newMode = mode || (isDarkMode ? 'light' : 'dark');\n            if (newMode !== 'dark' && newMode !== 'light') return;\n            html.setAttribute('data-theme', newMode);\n\n            const url = new URL(window.location);\n            url.searchParams.set('theme', newMode);\n            window.history.replaceState({}, '', url);\n        }\n        function toggleWidthMode(mode) {\n            const body = document.querySelector('body');\n            const widthToggleButton = document.querySelector('.width-toggle');\n            const isWide = body.getAttribute('data-width') === 'wide';\n            const newWidthMode = mode || (isWide ? 'narrow' : 'wide');\n            if (newWidthMode !== 'narrow' && newWidthMode !== 'wide') return;\n            body.setAttribute('data-width', newWidthMode);\n\n            const url = new URL(window.location);\n            url.searchParams.set('width', newWidthMode);\n            window.history.replaceState({}, '', url);\n\n            // Update the icon based on the current mode\n            const narrowIcon = widthToggleButton.querySelector('.narrow');\n            const expandIcon = widthToggleButton.querySelector('.expand');\n\n            if (newWidthMode === 'wide') {\n                expandIcon.style.display = \"none\";\n                narrowIcon.style.display = \"block\";\n            } else {\n                expandIcon.style.display = \"block\";\n                narrowIcon.style.display = \"none\";\n            }\n        }\n\n        const urlParams = new URLSearchParams(window.location.search);\n        const theme = urlParams.get('theme');\n        const width = urlParams.get('width');\n\n        if (theme) toggleDarkMode(theme);\n        if (width) toggleWidthMode(width);\n\n        document.querySelector('.toggle').addEventListener('click', () => toggleDarkMode());\n        document.querySelector('.width-toggle').addEventListener('click', () => toggleWidthMode());\n";
-	var worker_js_default = "/* The worker has no DOM or network access. Each worker receives one message's program. */\nconst renderer = globalThis.ChatExportDilRender\nconst send = globalThis.postMessage.bind(globalThis)\n// oxlint-disable-next-line no-new-func -- The CSP-restricted worker is the only place card programs run.\nconst execute = (code, scope) => new Function(...Object.keys(scope), code)(...Object.values(scope))\nconst state = new Map()\nconst defaults = new Map()\nconst live = {\n    handlers: [],\n    refs: [],\n    get(key, value) {\n        defaults.set(key, value)\n        return state.has(key) ? state.get(key) : value\n    },\n    set(key, next) {\n        const current = state.has(key) ? state.get(key) : defaults.get(key)\n        state.set(key, typeof next === 'function' ? next(current) : next)\n    },\n}\nlet program\n\nconst image = src => typeof src === 'string' && /^data:image\\/(?:png|jpeg|gif|webp|avif);base64,[\\w+/=]+$/i.test(src) ? src : undefined\n\nglobalThis.onmessage = ({ data }) => {\n    const { request, handler, value } = data\n    try {\n        if (!program) program = data.program\n        else live.handlers[handler]?.(value)\n        live.handlers.length = 0\n        const tree = renderer.evaluate(program, execute, { live })\n        const html = renderer.toHtml(tree, { live: true, math: renderer.mathml, image })\n        if (!html.trim()) throw new Error('The reply did not render')\n        send({ request, html })\n    }\n    catch {\n        send({ request, failed: true })\n    }\n}\n";
-	async function scriptHash(source) {
-		const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(standardizeLineBreaks(source)));
-		return `'sha256-${btoa(String.fromCharCode(...new Uint8Array(hash)))}'`;
-	}
-	function cardProgram(message) {
-		if (message.author.role !== "assistant" || message.channel && message.channel !== "final") return;
-		const dil = message.metadata?.model_dil_v2;
-		if (typeof dil?.code !== "string" || dil.code.length > 25e4 || !/\bDIL\.render\s*\(/.test(dil.code)) return;
-		const opGenui = dil.appData?.opGenui;
-		const results = Object.entries(opGenui?.componentResults ?? {}).flatMap(([id, component]) => {
-			if (!component?.state) return [];
-			const { url, title, file_name, items, images } = component.state;
-			return [[id, {
-				componentName: component.componentName,
-				state: {
-					url,
-					title,
-					file_name,
-					images,
-					items: Array.isArray(items) ? items.map((item) => ({
-						url: item?.url,
-						title: item?.title,
-						source_label: item?.source_label
-					})) : void 0
-				}
-			}]];
-		});
-		return {
-			code: dil.code,
-			constants: dil.constants,
-			requiredComponents: dil.requiredComponents,
-			appData: opGenui ? { opGenui: {
-				componentResults: Object.fromEntries(results),
-				modelDataBindings: opGenui.modelDataBindings
-			} } : void 0
-		};
-	}
-	var scriptText = (source) => source.replaceAll(/<\/script/gi, "<\\/script");
-	async function cardRuntime() {
-		const renderScript = scriptText(`/*${LICENSE_raw_default}*/\n${dil_render_js_default}`);
-		const frameScript = scriptText(frame_js_default);
-		const launchScript = scriptText(document_js_default);
-		const [renderHash, frameHash, launchHash] = await Promise.all([
-			renderScript,
-			frameScript,
-			launchScript
-		].map(scriptHash));
-		const sources = `${renderHash} ${frameHash} 'unsafe-eval'`;
-		const document = `<!doctype html><html data-theme="${getColorScheme()}"><head><meta charset="UTF-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; worker-src blob:; script-src ${sources}; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'">
-    <style>body { margin: 0; color-scheme: light; } .dil-root { overflow-wrap: anywhere; }</style></head>
-    <body><div id="cards" class="dil-root live"></div>
-    <template id="worker-code">${escapeHtml(worker_js_default)}</template>
-    <script>${renderScript}<\/script><script>${frameScript}<\/script></body></html>`;
-		return {
-			sources: `${sources} ${launchHash}`,
-			html: `<template id="interactive-card-frame">${escapeHtml(document)}</template><script>${launchScript}<\/script>`
-		};
-	}
-	async function interactiveOptions(conversation) {
-		const programs = new Map(conversation.conversationNodes.flatMap(({ message }) => {
-			const program = message && cardProgram(message);
-			return program ? [[message.id, program]] : [];
-		}));
-		const [pageHash, cards] = await Promise.all([scriptHash(page_js_default), programs.size ? cardRuntime() : null]);
-		return {
-			head: `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${pageHash}${cards ? ` ${cards.sources}` : ""}; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'${cards ? "; worker-src blob:; frame-src 'self'" : ""}">`,
-			extraScripts: cards?.html,
-			renderContent(message, fallback) {
-				const program = programs.get(message.id);
-				if (!program) return fallback;
-				return `<div class="ce-rendered-reply" data-card-title="${escapeHtml(i18n.t("Rendered reply"))}">
-                <div class="ce-rendered-fallback">${fallback}</div>
-                <p role="status" hidden>${escapeHtml(i18n.t("Rendered HTML card unavailable"))}</p>
-                <template>${escapeHtml(JSON.stringify(program))}</template>
-            </div>`;
-			}
-		};
+	function getConversationSource(baseUrl, id) {
+		return id.startsWith("__dot__") ? `${baseUrl}/dots/${id.slice(DOT_CHAT_ID_PREFIX.length)}` : `${baseUrl}/c/${id}`;
 	}
 	function getMetaVariables({ title, model, modelSlug, createTime, updateTime }, source, date = dateStr()) {
 		return {
@@ -12715,7 +13359,7 @@
 		}).filter(Boolean).join("\n\n");
 		const date = dateStr();
 		const time = new Date().toISOString();
-		const source = `${baseUrl}/c/${id}`;
+		const source = getConversationSource(baseUrl, id);
 		const lang = document.documentElement.lang ?? "en";
 		const theme = getColorScheme();
 		const _metaList = resolveMetaList(metaList, getMetaVariables(conversation, source, date));
@@ -13622,9 +14266,8 @@
 			alert(i18n.t("Please start a conversation first"));
 			return false;
 		}
-		return await withThreadCapture((effect) => exportPng(fileNameFormat, effect)) ?? false;
-	}
-	async function exportPng(fileNameFormat, effect) {
+		getSnapdom();
+		const effect = new Effect();
 		const isDarkMode = getColorScheme() === "dark";
 		const redesignedThread = getRedesignedThread();
 		const source = redesignedThread ? await prepareRedesignedThread(redesignedThread, effect, isDarkMode) : await prepareLegacyThread(effect, isDarkMode);
@@ -13651,7 +14294,7 @@
 			downloadFile(fileName, "image/png", pngs[0]);
 			return true;
 		}
-		const zip = new jszip.default();
+		const zip = createZip();
 		const baseName = fileName.replace(/\.png$/, "");
 		const digits = String(pngs.length).length;
 		pngs.forEach((png, index) => {
@@ -13679,7 +14322,7 @@
 		const height = Math.max(screenshotEl.offsetHeight, screenshotEl.scrollHeight);
 		let capture = null;
 		try {
-			capture = await (0, _zumer_snapdom.snapdom)(screenshotEl, {
+			capture = await getSnapdom()(screenshotEl, {
 				embedFonts: true,
 				reconcile: true,
 				plugins: [growUserBubbles, keepLoadableFontFaces],
@@ -14004,7 +14647,7 @@
 		});
 		if (assets.size === 0 && files.size === 0) downloadFile(fileName, "text/markdown", markdown);
 		else {
-			const zip = new jszip.default();
+			const zip = createZip();
 			zip.file(fileName, markdown);
 			addImageFilesToZip(zip, assets);
 			addConversationFilesToZip(zip, files);
@@ -14060,7 +14703,7 @@
 	}
 	function conversationToMarkdown(conversation, metaList, imageMode) {
 		const { id, title, conversationNodes } = conversation;
-		const _metaList = resolveMetaList(metaList, getMetaVariables(conversation, `${baseUrl}/c/${id}`)).map(([name, val]) => `${name}: ${val}`);
+		const _metaList = resolveMetaList(metaList, getMetaVariables(conversation, getConversationSource(baseUrl, id))).map(([name, val]) => `${name}: ${val}`);
 		const frontMatter = _metaList.length > 0 ? `---\n${_metaList.join("\n")}\n---\n\n` : "";
 		const enableTimestamp = ScriptStorage.get("exporter:enable_timestamp") ?? false;
 		const timeStampMarkdown = ScriptStorage.get("exporter:timestamp_markdown") ?? false;
@@ -14456,6 +15099,10 @@
 		return true;
 	}
 	function copyToClipboard(text) {
+		if (typeof _GM_setClipboard === "function") {
+			_GM_setClipboard(text, "text");
+			return;
+		}
 		try {
 			navigator.clipboard.writeText(text);
 		} catch {
@@ -14650,32 +15297,27 @@
 	}
 	var Divider = () => o("div", { className: "ce-divider" });
 	async function refreshConversationList(cached, fetchPage, pageSize, maxItems) {
-		const known = new Map(cached.map((c) => [c.id, c.update_time]));
-		const fresh = [];
-		let total = null;
-		let offset = 0;
-		while (offset < maxItems) {
+		const known = new Map(cached.items.map((c) => [c.id, c.update_time]));
+		const head = new Map();
+		let hasMore = false;
+		while (head.size < maxItems) {
+			const offset = head.size;
 			const page = await fetchPage(offset, pageSize);
-			const items = page.items ?? [];
-			total = page.total;
-			const firstUnchanged = items.findIndex((c) => known.has(c.id) && known.get(c.id) === c.update_time);
-			if (firstUnchanged !== -1) {
-				fresh.push(...items.slice(0, firstUnchanged));
-				break;
+			for (const item of page.items) {
+				if (known.has(item.id) && known.get(item.id) === item.update_time) return {
+					items: [...head.values(), ...cached.items.filter((c) => !head.has(c.id))],
+					hasMore: cached.hasMore
+				};
+				if (!head.has(item.id)) head.set(item.id, item);
 			}
-			fresh.push(...items);
-			if (items.length < pageSize) break;
-			offset += pageSize;
+			hasMore = page.hasMore;
+			if (!hasMore) break;
+			if (head.size === offset) throw new Error("Conversation list refresh did not advance");
 		}
 		return {
-			head: fresh,
-			total
+			items: [...head.values()],
+			hasMore
 		};
-	}
-	function applyHead(head, items) {
-		if (head.length === 0) return items;
-		const headIds = new Set(head.map((c) => c.id));
-		return [...head, ...items.filter((c) => !headIds.has(c.id))];
 	}
 	function useGMStorage(key, initialValue) {
 		const [storedValue, setStoredValue] = h(() => ScriptStorage.get(key) ?? initialValue);
@@ -15325,10 +15967,8 @@
 	var exportingRef = { current: false };
 	var conversationCache = new Map();
 	var listCache = null;
-	function dropFromListCache(removed) {
-		if (!listCache) return;
-		const ids = new Set(removed.map((c) => c.id));
-		listCache = {
+	function dropFromListCache(ids) {
+		if (listCache) listCache = {
 			...listCache,
 			items: listCache.items.filter((c) => !ids.has(c.id))
 		};
@@ -15413,7 +16053,6 @@
 	}
 	function describeListLoadError(error) {
 		if (error instanceof RateLimitError) return error.retryAfterFromServer ? i18n.t("List Rate Limited Wait", { n: Math.ceil(error.retryAfterMs / 1e3) }) : i18n.t("List Rate Limited");
-		if (error instanceof Error && error.message) return error.message;
 		return i18n.t("List Load Failed");
 	}
 	var ProjectSelect = ({ projects, selected, setSelected, disabled, loading }) => {
@@ -15751,6 +16390,7 @@
 		const [projects, setProjects] = h([]);
 		const [selectedProjectId, setSelectedProjectId] = h(null);
 		const [projectsLoading, setProjectsLoading] = h(false);
+		const projectsRequestRef = _$1(null);
 		const selectedProject = projects.find((p) => p.id === selectedProjectId) ?? null;
 		const [loading, setLoading] = h(false);
 		const [error, setError] = h("");
@@ -15763,8 +16403,13 @@
 		const targetRef = _$1({ kind: "zip" });
 		const disabled = processing || selected.length === 0;
 		const [hasMore, setHasMore] = h(false);
+		const [hasMoreHidden, setHasMoreHidden] = h(false);
 		const [loadingMore, setLoadingMore] = h(false);
-		const [totalAvailable, setTotalAvailable] = h(null);
+		const loadMoreRequestRef = _$1(null);
+		const projectListRef = _$1(null);
+		const hiddenProjectScanRef = _$1(null);
+		const listAbortRef = _$1(null);
+		const [listRevision, setListRevision] = h(0);
 		const requestQueue = F$1(() => new RequestQueue(200, 1600), []);
 		const archiveQueue = F$1(() => new RequestQueue(200, 1600), []);
 		const deleteQueue = F$1(() => new RequestQueue(200, 1600), []);
@@ -15985,33 +16630,49 @@
 			startApiBatch,
 			finishExport
 		]);
+		const reloadAfterCancelledRemoval = T$1(() => {
+			setListRevision((revision) => revision + 1);
+		}, []);
+		const removeConversations = T$1((results) => {
+			const ids = new Set(results.filter((id) => id !== null));
+			setApiConversations((prev) => prev.filter((c) => !ids.has(c.id)));
+			setHiddenConversations((prev) => prev.filter((c) => !ids.has(c.id)));
+			dropFromListCache(ids);
+			setSelected([]);
+		}, []);
 		p(() => {
-			const off = archiveQueue.on("done", () => {
+			const off = archiveQueue.on("done", (results) => {
 				setProcessing(false);
-				setApiConversations((prev) => prev.filter((c) => !selected.some((s) => s.id === c.id)));
-				setHiddenConversations((prev) => prev.filter((c) => !selected.some((s) => s.id === c.id)));
-				dropFromListCache(selected);
-				setSelected([]);
-				alert(t("Conversation Archived Message"));
+				if (cancelledRef.current) {
+					reloadAfterCancelledRemoval();
+					return;
+				}
+				removeConversations(results);
+				alert(results.length === selected.length && results.every((id) => id !== null) ? t("Conversation Archived Message") : t("Error"));
 			});
 			return () => off();
 		}, [
 			archiveQueue,
+			reloadAfterCancelledRemoval,
+			removeConversations,
 			selected,
 			t
 		]);
 		p(() => {
-			const off = deleteQueue.on("done", () => {
+			const off = deleteQueue.on("done", (results) => {
 				setProcessing(false);
-				setApiConversations((prev) => prev.filter((c) => !selected.some((s) => s.id === c.id)));
-				setHiddenConversations((prev) => prev.filter((c) => !selected.some((s) => s.id === c.id)));
-				dropFromListCache(selected);
-				setSelected([]);
-				alert(t("Conversation Deleted Message"));
+				if (cancelledRef.current) {
+					reloadAfterCancelledRemoval();
+					return;
+				}
+				removeConversations(results);
+				alert(results.length === selected.length && results.every((id) => id !== null) ? t("Conversation Deleted Message") : t("Error"));
 			});
 			return () => off();
 		}, [
 			deleteQueue,
+			reloadAfterCancelledRemoval,
+			removeConversations,
 			selected,
 			t
 		]);
@@ -16144,39 +16805,43 @@
 			t
 		]);
 		const deleteAll = T$1(() => {
-			if (disabled) return;
+			if (disabled || loading || loadingMore) return;
 			if (!confirm(t("Conversation Delete Alert"))) return;
-			setIsExport(false);
-			setFileProgress(null);
+			cancelledRef.current = false;
+			listCache = null;
 			deleteQueue.clear();
 			selected.forEach(({ id, title }) => {
 				deleteQueue.add({
 					name: title,
-					request: () => deleteConversation(id)
+					request: () => deleteConversation(id).then((success) => success ? id : null)
 				});
 			});
 			deleteQueue.start();
 		}, [
 			disabled,
+			loading,
+			loadingMore,
 			selected,
 			deleteQueue,
 			t
 		]);
 		const archiveAll = T$1(() => {
-			if (disabled) return;
+			if (disabled || loading || loadingMore) return;
 			if (!confirm(t("Conversation Archive Alert"))) return;
-			setIsExport(false);
-			setFileProgress(null);
+			cancelledRef.current = false;
+			listCache = null;
 			archiveQueue.clear();
 			selected.forEach(({ id, title }) => {
 				archiveQueue.add({
 					name: title,
-					request: () => archiveConversation(id)
+					request: () => archiveConversation(id).then((success) => success ? id : null)
 				});
 			});
 			archiveQueue.start();
 		}, [
 			disabled,
+			loading,
+			loadingMore,
 			selected,
 			archiveQueue,
 			t
@@ -16186,6 +16851,7 @@
 			return () => {
 				exportingRef.current = false;
 				genRef.current++;
+				listAbortRef.current?.abort();
 				requestQueue.clear();
 				archiveQueue.clear();
 				deleteQueue.clear();
@@ -16199,103 +16865,156 @@
 			exportingRef.current = processing;
 		}, [processing]);
 		p(() => {
+			const controller = new AbortController();
 			setProjectsLoading(true);
-			fetchProjects().then(setProjects).catch((err) => console.error("Error fetching projects:", err)).finally(() => setProjectsLoading(false));
+			const request = fetchProjects(controller.signal);
+			projectsRequestRef.current = request;
+			request.then((items) => {
+				if (!controller.signal.aborted) setProjects(items);
+			}).catch((err) => {
+				if (!controller.signal.aborted) console.error("Error fetching projects:", err);
+			}).finally(() => {
+				if (!controller.signal.aborted) setProjectsLoading(false);
+			});
+			return () => controller.abort();
+		}, []);
+		const loadHiddenProjects = T$1(async (mainItems, limit, signal) => {
+			if (!hiddenProjectScanRef.current) {
+				const projects = await projectsRequestRef.current;
+				if (!projects || signal.aborted) return;
+				hiddenProjectScanRef.current = {
+					pending: projects.map(({ id }) => ({
+						id,
+						cursor: null,
+						seenCursors: new Set()
+					})),
+					loadedIds: new Set()
+				};
+			}
+			const scan = hiddenProjectScanRef.current;
+			const mainIds = new Set(mainItems.map(({ id }) => id));
+			try {
+				await fetchHiddenProjectConversations(scan, mainIds, limit, (batch) => {
+					if (!signal.aborted) setHiddenConversations((previous) => [...previous, ...batch]);
+				}, signal);
+			} finally {
+				if (!signal.aborted) setHasMoreHidden(scan.pending.length > 0);
+			}
 		}, []);
 		p(() => {
 			const gen = ++fetchGenRef.current;
-			const alive = () => gen === fetchGenRef.current;
+			const controller = new AbortController();
+			listAbortRef.current = controller;
+			const { signal } = controller;
+			const alive = () => gen === fetchGenRef.current && !signal.aborted;
+			const project = selectedProjectId === null ? null : {
+				id: selectedProjectId,
+				cursor: null,
+				seenCursors: new Set()
+			};
+			projectListRef.current = project;
+			hiddenProjectScanRef.current = null;
+			const cache = project === null && listCache?.limit === exportAllLimit ? listCache : null;
 			setSelected([]);
 			setHiddenConversations([]);
-			const loadHiddenProjectConversations = async (mainIds) => {
-				const projects = await fetchProjects();
-				if (!alive()) return;
-				await fetchHiddenProjectConversations(projects, (id) => mainIds.has(id), exportAllLimit, (batch) => {
-					if (alive()) setHiddenConversations((prev) => [...prev, ...batch]);
-				});
-			};
-			const cache = selectedProjectId === null && listCache?.limit === exportAllLimit ? listCache : null;
-			if (cache) {
-				setApiConversations(cache.items);
-				setHasMore(cache.hasMore);
-				setTotalAvailable(cache.total);
-				setError("");
-				setLoading(true);
-				loadHiddenProjectConversations(new Set(cache.items.map((c) => c.id))).catch((err) => {
-					console.error("Error fetching project conversations:", err);
-					if (alive()) setError(describeListLoadError(err));
-				}).finally(() => {
-					if (alive()) setLoading(false);
-				});
-				refreshConversationList(cache.items, (offset, limit) => fetchConversationsPage(null, offset, limit), 100, exportAllLimit).then(({ head, total }) => {
-					if (listCache) listCache = {
-						...listCache,
-						items: applyHead(head, listCache.items),
-						total: listCache.total !== null ? total : null
-					};
-					if (!alive() || !listCache) return;
-					setApiConversations((prev) => applyHead(head, prev));
-					setTotalAvailable(listCache.total);
-					const byId = new Map(head.map((c) => [c.id, c]));
-					setSelected((prev) => prev.map((c) => byId.get(c.id) ?? c));
-				}).catch((err) => console.error("Error refreshing conversations:", err));
-				return;
-			}
-			setApiConversations([]);
-			setHasMore(false);
-			setTotalAvailable(null);
+			setLoadingMore(false);
+			setApiConversations(cache?.items ?? []);
+			setHasMore(cache?.hasMore ?? false);
+			setHasMoreHidden(false);
 			setError("");
 			setLoading(true);
-			let loadedHasMore = false;
-			let loadFailed = false;
-			fetchAllConversations(selectedProjectId, exportAllLimit, (batch) => {
-				if (alive()) setApiConversations((prev) => [...prev, ...batch]);
-			}, (hasMore) => {
-				loadedHasMore = hasMore;
-				if (alive()) setHasMore(hasMore);
-			}, (error) => {
-				loadFailed = true;
-				if (alive()) setError(describeListLoadError(error));
-			}).then(async (items) => {
-				if (selectedProjectId === null && items.length > 0 && !loadFailed) listCache = {
+			const load = async () => {
+				let items = [];
+				let hasMore = false;
+				if (cache) {
+					const refreshed = await refreshConversationList(cache, (offset, limit) => fetchConversationsPage(offset, limit, signal), 100, exportAllLimit);
+					if (!alive()) return;
+					items = refreshed.items;
+					hasMore = refreshed.hasMore;
+					setApiConversations(items);
+					setHasMore(hasMore);
+					const byId = new Map(items.map((item) => [item.id, item]));
+					setSelected((previous) => previous.flatMap(({ id }) => {
+						const refreshedItem = byId.get(id);
+						return refreshedItem ? [refreshedItem] : [];
+					}));
+				} else {
+					const loadedIds = new Set();
+					while (items.length < exportAllLimit) {
+						const page = await fetchConversationListPage(project, loadedIds, exportAllLimit - items.length, signal);
+						if (!alive()) return;
+						items.push(...page.items);
+						hasMore = page.hasMore;
+						if (page.items.length > 0) setApiConversations((prev) => [...prev, ...page.items]);
+						setHasMore(hasMore);
+						if (page.error) throw page.error;
+						if (!hasMore) break;
+					}
+				}
+				if (project !== null) return;
+				if (!cache || listCache === cache) listCache = {
 					limit: exportAllLimit,
 					items,
-					hasMore: loadedHasMore,
-					total: null
+					hasMore
 				};
-				if (selectedProjectId === null && !loadFailed && alive()) await loadHiddenProjectConversations(new Set(items.map((c) => c.id)));
-			}).catch((err) => {
+				await loadHiddenProjects(items, exportAllLimit, signal);
+			};
+			load().catch((err) => {
 				if (!alive()) return;
-				console.error("Error fetching conversations:", err);
+				console.error("Error loading conversation list:", err);
 				setError(describeListLoadError(err));
 			}).finally(() => {
 				if (alive()) setLoading(false);
 			});
-		}, [exportAllLimit, selectedProjectId]);
+			return () => controller.abort();
+		}, [
+			exportAllLimit,
+			selectedProjectId,
+			listRevision,
+			loadHiddenProjects
+		]);
 		const loadMore = T$1(async () => {
-			if (loadingMore) return;
+			const signal = listAbortRef.current?.signal;
+			if (!signal || signal.aborted || loadMoreRequestRef.current === signal || !hasMore && !hasMoreHidden) return;
+			loadMoreRequestRef.current = signal;
+			const gen = fetchGenRef.current;
+			const alive = () => gen === fetchGenRef.current && !signal.aborted;
+			const project = projectListRef.current;
 			setLoadingMore(true);
+			setError("");
 			try {
-				const page = await fetchConversationsPage(selectedProjectId, apiConversations.length, 100);
-				setApiConversations((prev) => [...prev, ...page.items]);
-				if (page.total !== null) setTotalAvailable(page.total);
-				const more = page.items.length >= 100 && (page.total === null || apiConversations.length + page.items.length < page.total);
-				setHasMore(more);
-				if (selectedProjectId === null && listCache) listCache = {
-					...listCache,
-					items: [...listCache.items, ...page.items],
-					hasMore: more,
-					total: page.total ?? listCache.total
+				if (!hasMore) {
+					await loadHiddenProjects(apiConversations, 100, signal);
+					return;
+				}
+				const page = await fetchConversationListPage(project, new Set(apiConversations.map((c) => c.id)), 100, signal);
+				if (!alive()) return;
+				const items = [...apiConversations, ...page.items];
+				setApiConversations(items);
+				setHasMore(page.hasMore);
+				if (page.error) throw page.error;
+				if (project !== null) return;
+				listCache = {
+					limit: exportAllLimit,
+					items,
+					hasMore: page.hasMore
 				};
+				if (!hiddenProjectScanRef.current) await loadHiddenProjects(items, exportAllLimit, signal);
 			} catch (err) {
-				console.error("loadMore error", err);
+				if (alive()) {
+					console.error("Error loading more conversations:", err);
+					setError(describeListLoadError(err));
+				}
 			} finally {
-				setLoadingMore(false);
+				if (loadMoreRequestRef.current === signal) loadMoreRequestRef.current = null;
+				if (alive()) setLoadingMore(false);
 			}
 		}, [
-			loadingMore,
-			apiConversations.length,
-			selectedProjectId
+			apiConversations,
+			exportAllLimit,
+			hasMore,
+			hasMoreHidden,
+			loadHiddenProjects
 		]);
 		const totalBatches = Math.ceil(selected.length / 100) || 1;
 		const stageLabel = fileProgress ? describeFileProgress(fileProgress, exportType, t) : isExport ? t("Fetching conversations") : progress.currentName;
@@ -16324,14 +17043,12 @@
 		const [probeHeaders, setProbeHeaders] = h({});
 		const runProbe = T$1(async () => {
 			setProbeStatus("testing");
+			setProbeHeaders({});
 			try {
 				const result = await probeApi();
 				setProbeHeaders(result.rateLimitHeaders);
-				if (result.ok) setProbeStatus("ok");
-				else {
-					setProbeStatus("rate_limited");
-					setProbeRetryAfterSecs(result.retryAfterMs != null ? Math.round(result.retryAfterMs / 1e3) : void 0);
-				}
+				setProbeRetryAfterSecs(result.retryAfterMs != null ? Math.ceil(result.retryAfterMs / 1e3) : void 0);
+				setProbeStatus(result.status);
 			} catch {
 				setProbeStatus("error");
 			}
@@ -16359,6 +17076,7 @@
 						}), exportSource === "API" && o("button", {
 							className: "ce-icon-button",
 							"aria-label": t("Export from official export file"),
+							disabled: processing,
 							onClick: () => fileInputRef.current?.click(),
 							children: o(IconUpload, { className: "ce-icon" })
 						})]
@@ -16389,9 +17107,9 @@
 				error,
 				exportType
 			}),
-			exportSource === "API" && !loading && !processing && hasMore && o("div", {
+			exportSource === "API" && !loading && !processing && (hasMore || hasMoreHidden) && o("div", {
 				className: "ce-load-more",
-				children: [o("button", {
+				children: o("button", {
 					className: "ce-button ce-button-neutral",
 					style: {
 						fontSize: "0.8rem",
@@ -16399,18 +17117,8 @@
 					},
 					disabled: loadingMore,
 					onClick: loadMore,
-					children: loadingMore ? `${t("Loading")}...` : totalAvailable !== null ? t("Load more conversations remaining", {
-						n: 100,
-						remaining: totalAvailable - apiConversations.length
-					}) : t("Load more conversations", { n: 100 })
-				}), totalAvailable !== null && !loadingMore && o("span", {
-					className: "ce-muted-count",
-					children: [
-						apiConversations.length,
-						" / ",
-						totalAvailable
-					]
-				})]
+					children: loadingMore ? `${t("Loading")}...` : t("Load more conversations", { n: selectedProjectId === null ? 100 : 50 })
+				})
 			}),
 			o("div", {
 				className: "ce-action-bar",
@@ -16428,13 +17136,13 @@
 					children: [
 						o("button", {
 							className: "ce-button ce-button-red",
-							disabled: disabled || exportSource === "Local",
+							disabled: disabled || loading || loadingMore || exportSource === "Local",
 							onClick: archiveAll,
 							children: t("Archive")
 						}),
 						o("button", {
 							className: "ce-button ce-button-red",
-							disabled: disabled || exportSource === "Local",
+							disabled: disabled || loading || loadingMore || exportSource === "Local",
 							onClick: deleteAll,
 							children: t("Delete")
 						}),
@@ -16783,7 +17491,7 @@
 		const [succeed, setSucceed] = h(false);
 		const handleClick = typeof onClick === "function" ? async (e) => {
 			e.preventDefault();
-			if (loading) return;
+			if (loading || disabled) return;
 			try {
 				setLoading(true);
 				if (await onClick()) {
@@ -16792,6 +17500,8 @@
 				}
 			} catch (error) {
 				console.error(error);
+				if (error instanceof LibraryLoadError) alert(error.message);
+				else if (error instanceof DotExportError) alert(i18n.t(error.message));
 			} finally {
 				setLoading(false);
 			}
@@ -17295,8 +18005,8 @@
 		});
 	};
 	_css("/*\n * The exporter owns all of its styles. The only things it takes from\n * ChatGPT are the theme variables below, each with a fallback so the UI\n * still works when ChatGPT renames or drops one, and the light/dark switch.\n */\n\nhtml {\n    --ce-text-primary: var(--color-text-primary, #0d0d0d);\n    --ce-text-secondary: var(--color-text-secondary, #5d5d5d);\n    --ce-text-tertiary: var(--color-text-tertiary, #8f8f8f);\n    --ce-border: var(--color-token-border-default, #0000001a);\n    --ce-border-light: var(--color-token-border-light, #0000000d);\n    --ce-hover: var(--color-token-list-hover-background, #0000000d);\n    /* ChatGPT's switches use this, and it follows the accent in Appearance. */\n    --ce-accent: var(--color-chart-blue, #3a83f7);\n    --ce-danger: var(--color-text-danger, #fa423e);\n    --ce-menu-arrow: var(--sidebar-surface-secondary, #ececec);\n\n    --ce-control-border: #6f6e77;\n    --ce-menu-surface: #ffffff;\n    --ce-menu-border: #0d0d0d26;\n    --ce-dialog-surface: #f3f3f3;\n    --ce-dialog-surface-plain: #ffffff;\n    --ce-card-surface: #ffffff;\n    --ce-input-surface: #fafafa;\n    --ce-track: rgb(229 231 235);\n    --ce-list-header-surface: #f9fafb;\n}\n\n:is(.dark, [data-theme=\"dark\"]) {\n    --ce-text-primary: var(--color-text-primary, #ededed);\n    --ce-text-secondary: var(--color-text-secondary, #cdcdcd);\n    --ce-text-tertiary: var(--color-text-tertiary, #afafaf);\n    --ce-border: var(--color-token-border-default, #ffffff26);\n    --ce-border-light: var(--color-token-border-light, #ffffff0d);\n    --ce-hover: var(--color-token-list-hover-background, #ffffff1a);\n    --ce-menu-arrow: var(--sidebar-surface-secondary, #212121);\n    --ce-danger: var(--color-text-danger, #ff6764);\n\n    --ce-menu-surface: #2a2a2a;\n    --ce-menu-border: var(--color-token-border-default, #ffffff26);\n    --ce-dialog-surface: #2a2a2a;\n    --ce-dialog-surface-plain: #2a2a2a;\n    --ce-card-surface: rgb(255 255 255 / 5%);\n    --ce-input-surface: #2f2f2f;\n    --ce-track: rgb(255 255 255 / 10%);\n    --ce-list-header-surface: #1f2937;\n}\n\n/*\n * Reset everything under our roots, so ChatGPT's base styles neither help\n * nor break us. :where() keeps it at zero specificity, so any of our own\n * class rules win over it.\n */\n:where(.ce-root, .ce-root *, .ce-root ::before, .ce-root ::after) {\n    box-sizing: border-box;\n    margin: 0;\n    padding: 0;\n    border: 0 solid;\n}\n\n:where(.ce-root :is(button, input, select, textarea)) {\n    font: inherit;\n    color: inherit;\n}\n\n/* A background drops the native look of a range input, so leave it alone. */\n:where(.ce-root :is(button, input:not([type=\"range\"]), select, textarea)) {\n    background-color: transparent;\n}\n\n:where(.ce-root :is(button, select, [role=\"button\"])) {\n    cursor: pointer;\n}\n\n:where(.ce-root :is(ul, ol)) {\n    list-style: none;\n}\n\n:where(.ce-root svg) {\n    display: block;\n    flex-shrink: 0;\n}\n\n:where(.ce-root [hidden]) {\n    display: none;\n}\n\n.ce-icon {\n    width: 1rem;\n    height: 1rem;\n}\n\n.ce-icon-sm {\n    width: 0.75rem;\n    height: 0.75rem;\n}\n\n.ce-icon-md {\n    width: 1.25rem;\n    height: 1.25rem;\n}\n\n.ce-icon-lg {\n    width: 1.5rem;\n    height: 1.5rem;\n}\n\n.ce-hstack {\n    display: flex;\n    align-items: center;\n    gap: 0.5rem;\n}\n\n.ce-mt-2 {\n    margin-top: 0.5rem;\n}\n\n.ce-truncate {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n}\n\n@keyframes ce-fade-in {\n    from {\n        opacity: 0;\n    }\n    to {\n        opacity: 1;\n    }\n}\n\n@keyframes ce-slide-up {\n    from {\n        transform: translateY(100%);\n    }\n    to {\n        transform: translateY(0);\n    }\n}\n\n@keyframes ce-pointer-fade-in {\n    from {\n        opacity: 0;\n        pointer-events: none;\n    }\n    to {\n        opacity: 1;\n        pointer-events: auto;\n    }\n}\n\n@keyframes ce-rotate {\n    from {\n        transform: rotate(0deg);\n    }\n    to {\n        transform: rotate(360deg);\n    }\n}\n\n@keyframes ce-circular-dash {\n    0% {\n        stroke-dasharray: 1px, 200px;\n        stroke-dashoffset: 0;\n    }\n    50% {\n        stroke-dasharray: 100px, 200px;\n        stroke-dashoffset: -15px;\n    }\n    100% {\n        stroke-dasharray: 100px, 200px;\n        stroke-dashoffset: -125px;\n    }\n}\n");
-	_css(".ce-timestamp {\n    display: block;\n    width: 100%;\n    font-size: 0.875rem;\n    line-height: 1.25rem;\n    text-align: right;\n    color: var(--ce-text-tertiary);\n}\n\nspan[data-time-format] {\n    display: none;\n}\n\nbody[data-time-format=\"12\"] span[data-time-format=\"12\"] {\n    display: inline;\n}\n\nbody[data-time-format=\"24\"] span[data-time-format=\"24\"] {\n    display: inline;\n}\n\n.ce-menu-item {\n    display: flex;\n    flex-shrink: 0;\n    align-items: center;\n    gap: 12px;\n    height: 46px;\n    border: 1px solid var(--ce-menu-border);\n    border-radius: 8px;\n    cursor: pointer;\n    transition: background-color 0.2s;\n}\n\n.ce-menu-item[disabled] {\n    filter: brightness(0.5);\n}\n\n.ce-menu-item:not([disabled]):hover {\n    background-color: var(--ce-hover);\n}\n\n.ce-menu-item-loading {\n    display: flex;\n    align-items: center;\n    justify-content: center;\n    width: 100%;\n    height: 100%;\n}\n\n.ce-nav-trigger {\n    min-width: 0;\n    border: 0;\n    color: var(--ce-text-primary);\n}\n\n/* Mark the trigger while its menu is open, like ChatGPT's selected rail items. */\n[data-state=\"open\"] > .ce-nav-trigger {\n    color: var(--ce-text-primary);\n    background-color: var(--ce-hover);\n}\n\n.ce-nav-trigger .ce-menu-item-text {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n}\n\n/* Same box as ChatGPT's sidebar rows, so the icon lines up with theirs. */\n.ce-nav-trigger-expanded {\n    margin: 0 0 8px;\n    padding-inline: 10px;\n}\n\n.ce-nav-trigger-collapsed {\n    width: 32px;\n    height: 32px;\n    margin: 0 auto 0.5rem;\n    padding: 0;\n    justify-content: center;\n    gap: 0;\n    border-radius: 8px;\n    color: var(--ce-text-secondary);\n}\n\n.ce-nav-trigger-collapsed .ce-menu-item-text {\n    display: none;\n}\n\n.ce-divider {\n    height: 1px;\n    background-color: var(--ce-border-light);\n}\n\n.ce-card {\n    display: grid;\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n    gap: 4px;\n    padding: 8px;\n    color: var(--ce-text-primary);\n    background-color: var(--ce-menu-surface);\n    border-radius: 1rem;\n    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.08);\n    transition: opacity 0.2s;\n    animation: ce-fade-in 0.3s;\n}\n\n.ce-card-mobile {\n    animation: ce-slide-up 0.3s;\n}\n\n:is(.dark, [data-theme=\"dark\"]) .ce-card {\n    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.3);\n}\n\n.ce-card .ce-menu-item {\n    column-gap: 8px;\n    padding-inline: 8px;\n}\n\n.ce-dialog .ce-menu-item {\n    padding-inline-start: 8px;\n}\n\n/* HoverCard sets left/top. ChatGPT's main column carries its own z-index,\n   so raise the card above it. Dialogs sit in the top layer, above this. */\n.ce-card {\n    position: fixed;\n    z-index: 999;\n}\n\n/* HoverCard sets data-side from the page's direction, not the card's: the\n   arrow points at the trigger, whatever language the menu is in. */\n.ce-card-arrow {\n    position: absolute;\n    left: -8px;\n    fill: var(--ce-menu-arrow);\n    stroke: var(--ce-menu-border);\n}\n\n.ce-card[data-side=\"left\"] .ce-card-arrow {\n    left: auto;\n    right: -8px;\n    transform: scaleX(-1);\n}\n\n.ce-row-half {\n    grid-column: auto / span 1;\n}\n\n.ce-row-full {\n    grid-column: auto / span 2;\n}\n\n.ce-backdrop {\n    display: block;\n    position: fixed;\n    inset: 0;\n    background-color: rgba(0, 0, 0, 0.5);\n    animation: ce-pointer-fade-in 0.3s;\n}\n");
-	_css("/* Native <dialog>: the backdrop replaces a separate overlay element. */\n.ce-dialog::backdrop {\n    background-color: rgba(0, 0, 0, 0.44);\n    animation: ce-fade-in 150ms cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.ce-dialog {\n    color: var(--ce-text-primary);\n    background-color: var(--ce-dialog-surface);\n    border-radius: 6px;\n    box-shadow: hsl(206 22% 7% / 35%) 0px 10px 38px -10px, hsl(206 22% 7% / 20%) 0px 10px 20px -15px;\n    position: fixed;\n    /* The UA sheet sets inset: 0 and margin: auto on a modal <dialog>. */\n    inset: 50% auto auto 50%;\n    margin: 0;\n    border: 0;\n    transform: translate(-50%, -50%);\n    width: 90vw;\n    max-width: 560px;\n    max-height: 85vh;\n    overflow: hidden;\n    padding: 16px 24px;\n    outline: none;\n    animation: ce-content-show 150ms cubic-bezier(0.16, 1, 0.3, 1);\n    display: flex;\n    flex-direction: column;\n}\n\n/* display: flex above would otherwise show a closed <dialog>. */\n.ce-dialog:not([open]) {\n    display: none;\n}\n\n.ce-dialog-plain {\n    background-color: var(--ce-dialog-surface-plain);\n}\n\n:is(.dark, [data-theme=\"dark\"]) .ce-dialog {\n    border: 1px solid #40414f;\n}\n\n.ce-dialog-title {\n    margin: 0 0 16px 0;\n    font-weight: 500;\n    font-size: 20px;\n    line-height: 1.5;\n    flex-shrink: 0;\n}\n\n.ce-dialog-body {\n    flex: 1;\n    min-height: 0;\n    overflow-y: auto;\n    overflow-x: hidden;\n}\n\n.ce-dialog-footer {\n    display: flex;\n    flex-shrink: 0;\n    justify-content: flex-end;\n    padding-top: 16px;\n}\n\n.ce-button {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    border-radius: 4px;\n    padding: 0 15px;\n    font-size: 15px;\n    line-height: 1;\n    height: 35px;\n}\n.ce-button-strong {\n    font-weight: 700;\n}\n.ce-button-green {\n    background-color: #ddf3e4;\n    color: #18794e;\n}\n.ce-button-green:hover {\n    background-color: #ccebd7;\n}\n.ce-button-red {\n    background-color: #f9d9d9;\n    color: #a71d2a;\n}\n.ce-button-neutral {\n    color: #6f6e77;\n    border: 1px solid #6f6e77;\n    font-size: 13px;\n    height: 26px;\n    padding: 0 8px;\n}\n.ce-button-neutral:hover {\n    background-color: rgba(111, 110, 119, 0.1);\n}\n:is(.dark, [data-theme=\"dark\"]) .ce-button-neutral {\n    color: #a0a0a8;\n    border-color: #a0a0a8;\n}\n:is(.dark, [data-theme=\"dark\"]) .ce-button-neutral:hover {\n    background-color: rgba(160, 160, 168, 0.1);\n}\n.ce-button:disabled,\n.ce-button:disabled:hover {\n    opacity: 0.5;\n    color: #6f6e77;\n    background-color: #e0e0e0;\n    cursor: not-allowed;\n}\n\n.ce-icon-button {\n    border-radius: 100%;\n    height: 25px;\n    width: 25px;\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    color: var(--ce-text-secondary);\n}\n.ce-icon-button:hover {\n    background-color: var(--ce-hover);\n}\n\n.ce-close-button {\n    position: absolute;\n    top: 10px;\n    inset-inline-end: 10px;\n}\n\n.ce-input {\n    width: 100%;\n    flex: 1;\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    border-radius: 4px;\n    padding: 0 10px;\n    font-size: 15px;\n    line-height: 1;\n    color: var(--ce-text-primary);\n    background-color: var(--ce-input-surface);\n    box-shadow: 0 0 0 1px var(--ce-control-border);\n    height: 35px;\n    outline: none;\n}\n\n.ce-select {\n    appearance: none;\n    height: 2rem;\n    padding-block: 0;\n    padding-inline: 0.5rem 2rem;\n    width: auto;\n    min-width: 7.5rem;\n    border-radius: 4px;\n    color: var(--ce-text-primary);\n    background-color: var(--ce-input-surface);\n    /* Our own chevron, since appearance: none drops the native one. */\n    background-image: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238f8f8f' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E\");\n    background-repeat: no-repeat;\n    background-position: right 0.5rem center;\n    background-size: 1rem;\n    box-shadow: 0 0 0 1px var(--ce-control-border);\n}\n\n/* background-position has no logical keywords. */\n.ce-select:dir(rtl) {\n    background-position: left 0.5rem center;\n}\n\n.ce-select:disabled {\n    opacity: 0.6;\n    cursor: not-allowed;\n}\n\n/* ── Export dialog ── */\n\n.ce-export-source {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    padding-bottom: 12px;\n    margin-bottom: 12px;\n    border-bottom: 1px solid var(--ce-border);\n    color: var(--ce-text-secondary);\n}\n\n.ce-project-select {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    margin-bottom: 12px;\n    color: var(--ce-text-secondary);\n}\n\n.ce-select-search {\n    width: 100%;\n    padding: 8px 16px;\n    border: 1px solid var(--ce-control-border);\n    border-bottom: none;\n    border-radius: 4px 4px 0 0;\n    font-size: 14px;\n    outline: none;\n    flex-shrink: 0;\n}\n.ce-select-search::placeholder {\n    color: var(--ce-text-tertiary);\n}\n\n.ce-select-toolbar {\n    display: flex;\n    align-items: center;\n    /* Minimum breathing room between the select-all label and the right\n       group once the auto margin collapses under pressure */\n    gap: 12px;\n    padding: 12px 16px;\n    border: 1px solid var(--ce-control-border);\n    border-bottom: none;\n    flex-shrink: 0;\n}\n\n/* CJK labels wrap per-character when the row is squeezed — never shrink it */\n.ce-select-toolbar .ce-checkbox {\n    white-space: nowrap;\n    flex-shrink: 0;\n}\n\n.ce-select-toolbar-end {\n    display: flex;\n    align-items: center;\n    gap: 8px;\n    margin-inline-start: auto;\n    min-width: 0;\n}\n\n.ce-toolbar-loading {\n    display: flex;\n    align-items: center;\n    gap: 4px;\n    min-width: 0;\n    overflow: hidden;\n    white-space: nowrap;\n    font-size: 0.875rem;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-toolbar-status {\n    flex-shrink: 0;\n    height: auto;\n    font-size: 0.75rem;\n    padding-block: 2px;\n    padding-inline: 0.5rem 2rem;\n    width: 8.5rem;\n    text-overflow: ellipsis;\n}\n\n.ce-toolbar-hint {\n    min-width: 0;\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n    font-size: 0.75rem;\n    color: var(--ce-text-tertiary);\n    /* Highest shrink factor: the hint collapses before the loading\n       indicator starts truncating */\n    flex-shrink: 99;\n}\n\n.ce-toolbar-count {\n    flex-shrink: 0;\n    white-space: nowrap;\n    font-size: 0.875rem;\n    font-weight: 500;\n    font-variant-numeric: tabular-nums;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-select-list {\n    position: relative;\n    width: 100%;\n    flex: 1;\n    min-height: 120px;\n    padding: 12px 16px;\n    overflow-x: hidden;\n    overflow-y: auto;\n    border: 1px solid var(--ce-control-border);\n    border-radius: 0 0 4px 4px;\n    white-space: nowrap;\n}\n\n.ce-select-item {\n    display: flex;\n    align-items: center;\n    gap: 6px;\n    overflow: hidden;\n}\n\n.ce-select-item-empty {\n    color: var(--ce-text-tertiary);\n}\n\n.ce-select-item .ce-checkbox {\n    flex: 1;\n    min-width: 0;\n}\n\n.ce-select-item .ce-checkbox-label {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n}\n\n.ce-starred {\n    flex-shrink: 0;\n    color: #f59e0b;\n}\n\n.ce-select-item-meta {\n    flex-shrink: 0;\n    font-size: 0.7rem;\n    color: var(--ce-text-tertiary);\n    white-space: nowrap;\n    font-variant-numeric: tabular-nums;\n    min-width: 6.5rem;\n    text-align: end;\n}\n.ce-select-item-meta-active {\n    color: var(--ce-text-secondary);\n    font-weight: 600;\n}\n\n/* ── Sortable column header row ── */\n.ce-list-header {\n    display: flex;\n    align-items: center;\n    padding: 0 16px;\n    border: 1px solid var(--ce-control-border);\n    border-bottom: none;\n    background: var(--ce-list-header-surface);\n    user-select: none;\n    flex-shrink: 0;\n}\n\n.ce-list-header-cell {\n    flex-shrink: 0;\n    font-size: 0.68rem;\n    font-weight: 600;\n    color: var(--ce-text-tertiary);\n    letter-spacing: 0.03em;\n    text-transform: uppercase;\n    padding: 5px 4px;\n    white-space: nowrap;\n    min-width: 6.5rem;\n    text-align: end;\n}\n.ce-list-header-cell:hover {\n    color: var(--ce-text-primary);\n}\n.ce-list-header-cell-title {\n    flex: 1;\n    text-align: start;\n    padding-inline-start: 28px; /* align with checkbox label */\n}\n.ce-list-header-cell-active {\n    color: var(--ce-accent);\n}\n\n.ce-load-more {\n    display: flex;\n    align-items: center;\n    justify-content: center;\n    gap: 8px;\n    margin: 8px 0 4px;\n}\n\n.ce-muted-count {\n    font-size: 0.75rem;\n    font-variant-numeric: tabular-nums;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-action-bar {\n    display: flex;\n    flex-wrap: wrap;\n    align-items: center;\n    gap: 8px;\n    margin-top: 12px;\n}\n\n.ce-action-bar > .ce-select {\n    flex-shrink: 0;\n}\n\n/* The buttons wrap as one group, so Export never sits alone on its own row.\n   They only wrap among themselves when long labels overflow a full row. */\n.ce-action-buttons {\n    display: flex;\n    flex-wrap: wrap;\n    justify-content: flex-end;\n    flex-shrink: 0;\n    gap: 8px;\n    max-width: 100%;\n    margin-inline-start: auto;\n}\n\n.ce-batch-note {\n    margin-top: 6px;\n    font-size: 0.75rem;\n    text-align: end;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-folder-option {\n    display: flex;\n    align-items: center;\n    gap: 6px;\n    margin-top: 10px;\n}\n\n.ce-help {\n    position: relative;\n    display: inline-flex;\n}\n\n.ce-help-trigger {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    width: 16px;\n    height: 16px;\n    border: 1px solid var(--ce-text-tertiary);\n    border-radius: 50%;\n    font-size: 11px;\n    font-weight: 600;\n    line-height: 1;\n    color: var(--ce-text-tertiary);\n    cursor: help;\n}\n\n.ce-help-trigger:hover,\n.ce-help-trigger:focus-visible {\n    border-color: var(--ce-text-secondary);\n    color: var(--ce-text-secondary);\n}\n\n/* Opens upward: the option sits at the bottom of the dialog, which clips. */\n.ce-help-tooltip {\n    position: absolute;\n    bottom: calc(100% + 6px);\n    inset-inline-start: -8px;\n    z-index: 1;\n    width: max-content;\n    max-width: 320px;\n    padding: 8px 10px;\n    border: 1px solid var(--ce-control-border);\n    border-radius: 6px;\n    background-color: var(--ce-menu-surface);\n    box-shadow: 0 4px 12px rgb(0 0 0 / 15%);\n    font-size: 0.75rem;\n    line-height: 1.45;\n    color: var(--ce-text-primary);\n    visibility: hidden;\n    opacity: 0;\n    transition: opacity 120ms;\n    pointer-events: none;\n}\n\n.ce-help:hover .ce-help-tooltip,\n.ce-help-trigger:focus + .ce-help-tooltip {\n    visibility: visible;\n    opacity: 1;\n}\n\n.ce-progress-header {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 8px;\n    margin: 8px 0 4px;\n}\n\n.ce-progress-name {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n    font-size: 0.875rem;\n    color: var(--ce-text-secondary);\n}\n\n.ce-progress-count {\n    flex-shrink: 0;\n    font-size: 0.875rem;\n    font-variant-numeric: tabular-nums;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-progress {\n    width: 100%;\n    height: 10px;\n    margin-bottom: 16px;\n    border-radius: 9999px;\n    background-color: var(--ce-track);\n    overflow: hidden;\n}\n\n.ce-progress-bar {\n    height: 100%;\n    border-radius: 9999px;\n    background-color: var(--ce-accent);\n}\n\n.ce-progress-bar-waiting {\n    background-color: #f59e0b;\n}\n\n/* Shrinks and scrolls on its own, so a long report does not push the\n   options below it out of the dialog, which clips instead of scrolling. */\n.ce-export-report {\n    flex-shrink: 1;\n    min-height: 96px;\n    overflow-y: auto;\n    margin-top: 12px;\n    padding: 12px 14px;\n    border: 1px solid var(--ce-control-border);\n    border-radius: 6px;\n    background-color: var(--ce-list-header-surface);\n    font-size: 0.85rem;\n    color: var(--ce-text-primary);\n}\n\n.ce-export-report-header {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 8px;\n    margin-bottom: 6px;\n}\n\n.ce-export-report-title {\n    font-weight: 600;\n    font-size: 0.92rem;\n}\n\n.ce-export-report-warning {\n    margin-bottom: 6px;\n    color: var(--ce-danger);\n    font-size: 0.8rem;\n}\n\n.ce-export-report-stats {\n    display: flex;\n    flex-wrap: wrap;\n    gap: 12px;\n    font-variant-numeric: tabular-nums;\n    color: var(--ce-text-secondary);\n}\n\n.ce-export-report-ok {\n    margin-top: 6px;\n    font-size: 0.8rem;\n    color: var(--ce-accent);\n}\n\n.ce-export-report-failures-title {\n    margin-top: 10px;\n    margin-bottom: 4px;\n    font-weight: 600;\n    font-size: 0.8rem;\n    color: var(--ce-text-secondary);\n}\n\n.ce-export-report-list {\n    max-height: 140px;\n    overflow-y: auto;\n    padding: 6px 8px;\n    border: 1px solid var(--ce-border);\n    border-radius: 4px;\n    background-color: var(--ce-input-surface);\n    font-size: 0.76rem;\n    line-height: 1.45;\n}\n\n.ce-export-report-item {\n    padding: 4px 0;\n    border-bottom: 1px solid var(--ce-border);\n    word-break: break-word;\n}\n\n.ce-export-report-item:last-child {\n    border-bottom: none;\n}\n\n.ce-export-report-actions {\n    display: flex;\n    flex-wrap: wrap;\n    gap: 8px;\n    margin-top: 8px;\n}\n\n.ce-progress-bar-indeterminate {\n    width: 30%;\n    animation: ce-progress-indeterminate 1.5s ease-in-out infinite;\n}\n\n@keyframes ce-progress-indeterminate {\n    from { transform: translateX(-100%); }\n    to { transform: translateX(334%); }\n}\n\n@media (prefers-reduced-motion: reduce) {\n    .ce-progress-bar-indeterminate { animation: none; }\n}\n\n@media (max-width: 480px) {\n    .ce-dialog { max-height: 90vh; }\n    .ce-list-header-cell:last-child { display: none; }\n    .ce-select-item-meta:last-child { display: none; }\n    .ce-action-bar > .ce-select { width: 100%; }\n}\n\n@keyframes ce-content-show {\n    from {\n        opacity: 0;\n        transform: translate(-50%, -48%) scale(0.96);\n    }\n    to {\n        opacity: 1;\n        transform: translate(-50%, -50%) scale(1);\n    }\n}\n\n/* What the user types takes its own direction, so a Latin file name stays\n   left to right in the Arabic UI. dir=\"auto\" would do the same, but it\n   turns an empty field left to right and moves the placeholder with it. */\n.ce-input,\n.ce-select-search {\n    unicode-bidi: plaintext;\n}\n");
+	_css(".ce-timestamp {\n    display: block;\n    width: 100%;\n    font-size: 0.875rem;\n    line-height: 1.25rem;\n    text-align: right;\n    color: var(--ce-text-tertiary);\n}\n\nspan[data-time-format] {\n    display: none;\n}\n\nbody[data-time-format=\"12\"] span[data-time-format=\"12\"] {\n    display: inline;\n}\n\nbody[data-time-format=\"24\"] span[data-time-format=\"24\"] {\n    display: inline;\n}\n\n.ce-menu-item {\n    display: flex;\n    flex-shrink: 0;\n    align-items: center;\n    gap: 12px;\n    height: 46px;\n    border: 1px solid var(--ce-menu-border);\n    border-radius: 8px;\n    cursor: pointer;\n    transition: background-color 0.2s;\n}\n\n.ce-menu-item[disabled] {\n    cursor: not-allowed;\n    filter: brightness(0.5);\n}\n\n.ce-menu-item:not([disabled]):hover {\n    background-color: var(--ce-hover);\n}\n\n.ce-menu-item-loading {\n    display: flex;\n    align-items: center;\n    justify-content: center;\n    width: 100%;\n    height: 100%;\n}\n\n.ce-nav-trigger {\n    min-width: 0;\n    border: 0;\n    color: var(--ce-text-primary);\n}\n\n/* Mark the trigger while its menu is open, like ChatGPT's selected rail items. */\n[data-state=\"open\"] > .ce-nav-trigger {\n    color: var(--ce-text-primary);\n    background-color: var(--ce-hover);\n}\n\n.ce-nav-trigger .ce-menu-item-text {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n}\n\n/* Same box as ChatGPT's sidebar rows, so the icon lines up with theirs. */\n.ce-nav-trigger-expanded {\n    margin: 0 0 8px;\n    padding-inline: 10px;\n}\n\n.ce-nav-trigger-collapsed {\n    width: 32px;\n    height: 32px;\n    margin: 0 auto 0.5rem;\n    padding: 0;\n    justify-content: center;\n    gap: 0;\n    border-radius: 8px;\n    color: var(--ce-text-secondary);\n}\n\n.ce-nav-trigger-collapsed .ce-menu-item-text {\n    display: none;\n}\n\n.ce-divider {\n    height: 1px;\n    background-color: var(--ce-border-light);\n}\n\n.ce-card {\n    display: grid;\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n    gap: 4px;\n    padding: 8px;\n    color: var(--ce-text-primary);\n    background-color: var(--ce-menu-surface);\n    border-radius: 1rem;\n    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.08);\n    transition: opacity 0.2s;\n    animation: ce-fade-in 0.3s;\n}\n\n.ce-card-mobile {\n    animation: ce-slide-up 0.3s;\n}\n\n:is(.dark, [data-theme=\"dark\"]) .ce-card {\n    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.3);\n}\n\n.ce-card .ce-menu-item {\n    column-gap: 8px;\n    padding-inline: 8px;\n}\n\n.ce-dialog .ce-menu-item {\n    padding-inline-start: 8px;\n}\n\n/* HoverCard sets left/top. ChatGPT's main column carries its own z-index,\n   so raise the card above it. Dialogs sit in the top layer, above this. */\n.ce-card {\n    position: fixed;\n    z-index: 999;\n}\n\n/* HoverCard sets data-side from the page's direction, not the card's: the\n   arrow points at the trigger, whatever language the menu is in. */\n.ce-card-arrow {\n    position: absolute;\n    left: -8px;\n    fill: var(--ce-menu-arrow);\n    stroke: var(--ce-menu-border);\n}\n\n.ce-card[data-side=\"left\"] .ce-card-arrow {\n    left: auto;\n    right: -8px;\n    transform: scaleX(-1);\n}\n\n.ce-row-half {\n    grid-column: auto / span 1;\n}\n\n.ce-row-full {\n    grid-column: auto / span 2;\n}\n\n.ce-backdrop {\n    display: block;\n    position: fixed;\n    inset: 0;\n    background-color: rgba(0, 0, 0, 0.5);\n    animation: ce-pointer-fade-in 0.3s;\n}\n");
+	_css("/* Native <dialog>: the backdrop replaces a separate overlay element. */\n.ce-dialog::backdrop {\n    background-color: rgba(0, 0, 0, 0.44);\n    animation: ce-fade-in 150ms cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.ce-dialog {\n    color: var(--ce-text-primary);\n    background-color: var(--ce-dialog-surface);\n    border-radius: 6px;\n    box-shadow: hsl(206 22% 7% / 35%) 0px 10px 38px -10px, hsl(206 22% 7% / 20%) 0px 10px 20px -15px;\n    position: fixed;\n    /* The UA sheet sets inset: 0 and margin: auto on a modal <dialog>. */\n    inset: 50% auto auto 50%;\n    margin: 0;\n    border: 0;\n    transform: translate(-50%, -50%);\n    width: 90vw;\n    max-width: 560px;\n    max-height: 85vh;\n    overflow: hidden;\n    padding: 16px 24px;\n    outline: none;\n    animation: ce-content-show 150ms cubic-bezier(0.16, 1, 0.3, 1);\n    display: flex;\n    flex-direction: column;\n}\n\n/* display: flex above would otherwise show a closed <dialog>. */\n.ce-dialog:not([open]) {\n    display: none;\n}\n\n.ce-dialog-plain {\n    background-color: var(--ce-dialog-surface-plain);\n}\n\n:is(.dark, [data-theme=\"dark\"]) .ce-dialog {\n    border: 1px solid #40414f;\n}\n\n.ce-dialog-title {\n    margin: 0 0 16px 0;\n    font-weight: 500;\n    font-size: 20px;\n    line-height: 1.5;\n    flex-shrink: 0;\n}\n\n.ce-dialog-body {\n    flex: 1;\n    min-height: 0;\n    overflow-y: auto;\n    overflow-x: hidden;\n}\n\n.ce-dialog-footer {\n    display: flex;\n    flex-shrink: 0;\n    justify-content: flex-end;\n    padding-top: 16px;\n}\n\n.ce-button {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    border-radius: 4px;\n    padding: 0 15px;\n    font-size: 15px;\n    line-height: 1;\n    height: 35px;\n}\n.ce-button-strong {\n    font-weight: 700;\n}\n.ce-button-green {\n    background-color: #ddf3e4;\n    color: #18794e;\n}\n.ce-button-green:hover {\n    background-color: #ccebd7;\n}\n.ce-button-red {\n    background-color: #f9d9d9;\n    color: #a71d2a;\n}\n.ce-button-neutral {\n    color: #6f6e77;\n    border: 1px solid #6f6e77;\n    font-size: 13px;\n    height: 26px;\n    padding: 0 8px;\n}\n.ce-button-neutral:hover {\n    background-color: rgba(111, 110, 119, 0.1);\n}\n:is(.dark, [data-theme=\"dark\"]) .ce-button-neutral {\n    color: #a0a0a8;\n    border-color: #a0a0a8;\n}\n:is(.dark, [data-theme=\"dark\"]) .ce-button-neutral:hover {\n    background-color: rgba(160, 160, 168, 0.1);\n}\n.ce-button:disabled,\n.ce-button:disabled:hover {\n    opacity: 0.5;\n    color: #6f6e77;\n    background-color: #e0e0e0;\n    cursor: not-allowed;\n}\n\n.ce-icon-button {\n    border-radius: 100%;\n    height: 25px;\n    width: 25px;\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    color: var(--ce-text-secondary);\n}\n.ce-icon-button:hover {\n    background-color: var(--ce-hover);\n}\n\n.ce-close-button {\n    position: absolute;\n    top: 10px;\n    inset-inline-end: 10px;\n}\n\n.ce-input {\n    width: 100%;\n    flex: 1;\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    border-radius: 4px;\n    padding: 0 10px;\n    font-size: 15px;\n    line-height: 1;\n    color: var(--ce-text-primary);\n    background-color: var(--ce-input-surface);\n    box-shadow: 0 0 0 1px var(--ce-control-border);\n    height: 35px;\n    outline: none;\n}\n\n.ce-select {\n    appearance: none;\n    height: 2rem;\n    padding-block: 0;\n    padding-inline: 0.5rem 2rem;\n    width: auto;\n    min-width: 7.5rem;\n    border-radius: 4px;\n    color: var(--ce-text-primary);\n    background-color: var(--ce-input-surface);\n    /* Our own chevron, since appearance: none drops the native one. */\n    background-image: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238f8f8f' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E\");\n    background-repeat: no-repeat;\n    background-position: right 0.5rem center;\n    background-size: 1rem;\n    box-shadow: 0 0 0 1px var(--ce-control-border);\n}\n\n/* background-position has no logical keywords. */\n.ce-select:dir(rtl) {\n    background-position: left 0.5rem center;\n}\n\n.ce-select:disabled {\n    opacity: 0.6;\n    cursor: not-allowed;\n}\n\n/* ── Export dialog ── */\n\n.ce-export-source {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    padding-bottom: 12px;\n    margin-bottom: 12px;\n    border-bottom: 1px solid var(--ce-border);\n    color: var(--ce-text-secondary);\n}\n\n.ce-project-select {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    margin-bottom: 12px;\n    color: var(--ce-text-secondary);\n}\n\n.ce-select-search {\n    width: 100%;\n    padding: 8px 16px;\n    border: 1px solid var(--ce-control-border);\n    border-bottom: none;\n    border-radius: 4px 4px 0 0;\n    font-size: 14px;\n    outline: none;\n    flex-shrink: 0;\n}\n.ce-select-search::placeholder {\n    color: var(--ce-text-tertiary);\n}\n\n.ce-select-toolbar {\n    display: flex;\n    align-items: center;\n    /* Minimum breathing room between the select-all label and the right\n       group once the auto margin collapses under pressure */\n    gap: 12px;\n    padding: 12px 16px;\n    border: 1px solid var(--ce-control-border);\n    border-bottom: none;\n    flex-shrink: 0;\n}\n\n/* CJK labels wrap per-character when the row is squeezed — never shrink it */\n.ce-select-toolbar .ce-checkbox {\n    white-space: nowrap;\n    flex-shrink: 0;\n}\n\n.ce-select-toolbar-end {\n    display: flex;\n    align-items: center;\n    gap: 8px;\n    margin-inline-start: auto;\n    min-width: 0;\n}\n\n.ce-toolbar-loading {\n    display: flex;\n    align-items: center;\n    gap: 4px;\n    min-width: 0;\n    overflow: hidden;\n    white-space: nowrap;\n    font-size: 0.875rem;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-toolbar-status {\n    flex-shrink: 0;\n    height: auto;\n    font-size: 0.75rem;\n    padding-block: 2px;\n    padding-inline: 0.5rem 2rem;\n    width: 8.5rem;\n    text-overflow: ellipsis;\n}\n\n.ce-toolbar-hint {\n    min-width: 0;\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n    font-size: 0.75rem;\n    color: var(--ce-text-tertiary);\n    /* Highest shrink factor: the hint collapses before the loading\n       indicator starts truncating */\n    flex-shrink: 99;\n}\n\n.ce-toolbar-count {\n    flex-shrink: 0;\n    white-space: nowrap;\n    font-size: 0.875rem;\n    font-weight: 500;\n    font-variant-numeric: tabular-nums;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-select-list {\n    position: relative;\n    width: 100%;\n    flex: 1;\n    min-height: 120px;\n    padding: 12px 16px;\n    overflow-x: hidden;\n    overflow-y: auto;\n    border: 1px solid var(--ce-control-border);\n    border-radius: 0 0 4px 4px;\n    white-space: nowrap;\n}\n\n.ce-select-item {\n    display: flex;\n    align-items: center;\n    gap: 6px;\n    overflow: hidden;\n}\n\n.ce-select-item-empty {\n    color: var(--ce-text-tertiary);\n}\n\n.ce-select-item .ce-checkbox {\n    flex: 1;\n    min-width: 0;\n}\n\n.ce-select-item .ce-checkbox-label {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n}\n\n.ce-starred {\n    flex-shrink: 0;\n    color: #f59e0b;\n}\n\n.ce-select-item-meta {\n    flex-shrink: 0;\n    font-size: 0.7rem;\n    color: var(--ce-text-tertiary);\n    white-space: nowrap;\n    font-variant-numeric: tabular-nums;\n    min-width: 6.5rem;\n    text-align: end;\n}\n.ce-select-item-meta-active {\n    color: var(--ce-text-secondary);\n    font-weight: 600;\n}\n\n/* ── Sortable column header row ── */\n.ce-list-header {\n    display: flex;\n    align-items: center;\n    padding: 0 16px;\n    border: 1px solid var(--ce-control-border);\n    border-bottom: none;\n    background: var(--ce-list-header-surface);\n    user-select: none;\n    flex-shrink: 0;\n}\n\n.ce-list-header-cell {\n    flex-shrink: 0;\n    font-size: 0.68rem;\n    font-weight: 600;\n    color: var(--ce-text-tertiary);\n    letter-spacing: 0.03em;\n    text-transform: uppercase;\n    padding: 5px 4px;\n    white-space: nowrap;\n    min-width: 6.5rem;\n    text-align: end;\n}\n.ce-list-header-cell:hover {\n    color: var(--ce-text-primary);\n}\n.ce-list-header-cell-title {\n    flex: 1;\n    text-align: start;\n    padding-inline-start: 28px; /* align with checkbox label */\n}\n.ce-list-header-cell-active {\n    color: var(--ce-accent);\n}\n\n.ce-load-more {\n    display: flex;\n    align-items: center;\n    justify-content: center;\n    gap: 8px;\n    margin: 8px 0 4px;\n}\n\n.ce-muted-count {\n    font-size: 0.75rem;\n    font-variant-numeric: tabular-nums;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-action-bar {\n    display: flex;\n    flex-wrap: wrap;\n    align-items: center;\n    gap: 8px;\n    margin-top: 12px;\n}\n\n.ce-action-bar > .ce-select {\n    flex-shrink: 0;\n}\n\n/* The buttons wrap as one group, so Export never sits alone on its own row.\n   They only wrap among themselves when long labels overflow a full row. */\n.ce-action-buttons {\n    display: flex;\n    flex-wrap: wrap;\n    justify-content: flex-end;\n    flex-shrink: 0;\n    gap: 8px;\n    max-width: 100%;\n    margin-inline-start: auto;\n}\n\n.ce-batch-note {\n    margin-top: 6px;\n    font-size: 0.75rem;\n    text-align: end;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-folder-option {\n    display: flex;\n    align-items: center;\n    gap: 6px;\n    margin-top: 10px;\n}\n\n.ce-help {\n    position: relative;\n    display: inline-flex;\n}\n\n.ce-help-trigger {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    width: 16px;\n    height: 16px;\n    border: 1px solid var(--ce-text-tertiary);\n    border-radius: 50%;\n    font-size: 11px;\n    font-weight: 600;\n    line-height: 1;\n    color: var(--ce-text-tertiary);\n    cursor: help;\n}\n\n.ce-help-trigger:hover,\n.ce-help-trigger:focus-visible {\n    border-color: var(--ce-text-secondary);\n    color: var(--ce-text-secondary);\n}\n\n/* Opens upward: the option sits at the bottom of the dialog, which clips. */\n.ce-help-tooltip {\n    position: absolute;\n    bottom: calc(100% + 6px);\n    inset-inline-start: -8px;\n    z-index: 1;\n    width: max-content;\n    max-width: 320px;\n    padding: 8px 10px;\n    border: 1px solid var(--ce-control-border);\n    border-radius: 6px;\n    background-color: var(--ce-menu-surface);\n    box-shadow: 0 4px 12px rgb(0 0 0 / 15%);\n    font-size: 0.75rem;\n    line-height: 1.45;\n    color: var(--ce-text-primary);\n    visibility: hidden;\n    opacity: 0;\n    transition: opacity 120ms;\n    pointer-events: none;\n}\n\n.ce-help:hover .ce-help-tooltip,\n.ce-help-trigger:focus + .ce-help-tooltip {\n    visibility: visible;\n    opacity: 1;\n}\n\n.ce-progress-header {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 8px;\n    margin: 8px 0 4px;\n}\n\n.ce-progress-name {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n    font-size: 0.875rem;\n    color: var(--ce-text-secondary);\n}\n\n.ce-progress-count {\n    flex-shrink: 0;\n    font-size: 0.875rem;\n    font-variant-numeric: tabular-nums;\n    color: var(--ce-text-tertiary);\n}\n\n.ce-progress {\n    width: 100%;\n    height: 10px;\n    margin-bottom: 16px;\n    border-radius: 9999px;\n    background-color: var(--ce-track);\n}\n\n.ce-progress-bar {\n    height: 100%;\n    border-radius: 9999px;\n    background-color: var(--ce-accent);\n}\n\n.ce-progress-bar-waiting {\n    background-color: #f59e0b;\n}\n\n/* Shrinks and scrolls on its own, so a long report does not push the\n   options below it out of the dialog, which clips instead of scrolling. */\n.ce-export-report {\n    flex-shrink: 1;\n    min-height: 96px;\n    overflow-y: auto;\n    margin-top: 12px;\n    padding: 12px 14px;\n    border: 1px solid var(--ce-control-border);\n    border-radius: 6px;\n    background-color: var(--ce-list-header-surface);\n    font-size: 0.85rem;\n    color: var(--ce-text-primary);\n}\n\n.ce-export-report-header {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 8px;\n    margin-bottom: 6px;\n}\n\n.ce-export-report-title {\n    font-weight: 600;\n    font-size: 0.92rem;\n}\n\n.ce-export-report-warning {\n    margin-bottom: 6px;\n    color: var(--ce-danger);\n    font-size: 0.8rem;\n}\n\n.ce-export-report-stats {\n    display: flex;\n    flex-wrap: wrap;\n    gap: 12px;\n    font-variant-numeric: tabular-nums;\n    color: var(--ce-text-secondary);\n}\n\n.ce-export-report-ok {\n    margin-top: 6px;\n    font-size: 0.8rem;\n    color: var(--ce-accent);\n}\n\n.ce-export-report-failures-title {\n    margin-top: 10px;\n    margin-bottom: 4px;\n    font-weight: 600;\n    font-size: 0.8rem;\n    color: var(--ce-text-secondary);\n}\n\n.ce-export-report-list {\n    max-height: 140px;\n    overflow-y: auto;\n    padding: 6px 8px;\n    border: 1px solid var(--ce-border);\n    border-radius: 4px;\n    background-color: var(--ce-input-surface);\n    font-size: 0.76rem;\n    line-height: 1.45;\n}\n\n.ce-export-report-item {\n    padding: 4px 0;\n    border-bottom: 1px solid var(--ce-border);\n    word-break: break-word;\n}\n\n.ce-export-report-item:last-child {\n    border-bottom: none;\n}\n\n.ce-export-report-actions {\n    display: flex;\n    flex-wrap: wrap;\n    gap: 8px;\n    margin-top: 8px;\n}\n\n@media (max-width: 480px) {\n    .ce-dialog { max-height: 90vh; }\n    .ce-list-header-cell:last-child { display: none; }\n    .ce-select-item-meta:last-child { display: none; }\n    .ce-action-bar > .ce-select { width: 100%; }\n}\n\n@keyframes ce-content-show {\n    from {\n        opacity: 0;\n        transform: translate(-50%, -48%) scale(0.96);\n    }\n    to {\n        opacity: 1;\n        transform: translate(-50%, -50%) scale(1);\n    }\n}\n\n/* What the user types takes its own direction, so a Latin file name stays\n   left to right in the Arabic UI. dir=\"auto\" would do the same, but it\n   turns an empty field left to right and moves the placeholder with it. */\n.ce-input,\n.ce-select-search {\n    unicode-bidi: plaintext;\n}\n");
 	function useCollapsedSidebar(container, isMobile) {
 		const [isCollapsed, setIsCollapsed] = h(false);
 		p(() => {
@@ -17376,6 +18086,7 @@
 		const onClickOoba = T$1(() => exportToOoba(format), [format]);
 		const isMobile = useWindowResize(() => window.innerWidth) < 768;
 		const isCollapsedSidebar = useCollapsedSidebar(container, isMobile);
+		const isDot = isDotPage();
 		return o(k$1, { children: [
 			isMobile && open && o("div", {
 				className: "ce-backdrop",
@@ -17419,6 +18130,8 @@
 						text: t("Screenshot"),
 						icon: IconCamera,
 						className: "ce-row-half",
+						disabled: isDot,
+						title: isDot ? t("Screenshot Unavailable for Dot") : void 0,
 						onClick: onClickPng
 					}),
 					o(MenuItem, {
@@ -17678,4 +18391,4 @@
 			insert: (container) => getNavMenuInsertionTarget(target).before(container)
 		}));
 	}
-})(JSZip, window);
+})(window, window.JSZip);

@@ -22,7 +22,7 @@ import type { InteractiveOptions } from './cards'
 import defaultHead from './cards/head.html?raw'
 import page from './cards/page.js.txt?raw'
 import { escapeHtml, fillTemplate, metaDetailsHtml } from './htmlTemplate'
-import { getMetaVariables, resolveMetaList } from './meta'
+import { getConversationSource, getMetaVariables, resolveMetaList } from './meta'
 
 export async function exportInteractiveHtml(fileNameFormat: string, metaList: ExportMeta[]) {
     try {
@@ -174,7 +174,7 @@ function conversationToHtml(conversation: ConversationResult, avatar: string, me
 
     const date = dateStr()
     const time = new Date().toISOString()
-    const source = `${baseUrl}/c/${id}`
+    const source = getConversationSource(baseUrl, id)
     const lang = document.documentElement.lang ?? 'en'
     const theme = getColorScheme()
 

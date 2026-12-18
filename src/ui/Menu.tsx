@@ -7,6 +7,7 @@ import { exportToMarkdown } from '../exporter/markdown'
 import { exportToRenderedHtml } from '../exporter/renderedHtml'
 import { exportToText } from '../exporter/text'
 import { useWindowResize } from '../hooks/useWindowResize'
+import { isDotPage } from '../page'
 import { Dialog } from './Dialog'
 import { Divider } from './Divider'
 import { ExportDialog } from './ExportDialog'
@@ -128,6 +129,9 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
     const width = useWindowResize(() => window.innerWidth)
     const isMobile = width < 768
     const isCollapsedSidebar = useCollapsedSidebar(container, isMobile)
+    // ChatGPT navigates without reloading the script. Opening the menu
+    // re-renders it, so reading the URL here stays current.
+    const isDot = isDotPage()
 
     return (
         <>
@@ -182,6 +186,9 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
                     text={t('Screenshot')}
                     icon={IconCamera}
                     className="ce-row-half"
+                    // Dot conversations run to hundreds of messages, too long for a useful image.
+                    disabled={isDot}
+                    title={isDot ? t('Screenshot Unavailable for Dot') : undefined}
                     onClick={onClickPng}
                 />
                 <MenuItem
