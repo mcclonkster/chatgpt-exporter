@@ -13,6 +13,7 @@ vi.mock('../src/page', () => ({
     checkIfConversationStarted: () => page.started,
     getChatIdFromUrl: () => page.shared ? 'share-test' : 'chat-test',
     isSharePage: () => page.shared,
+    isDotPage: () => false,
     isTemporaryChat: () => false,
 }))
 vi.mock('../src/temporaryChat', () => ({

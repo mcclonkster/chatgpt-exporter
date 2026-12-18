@@ -15,7 +15,7 @@ import { collectConversations } from '../utils/importFiles'
 import { RequestQueue } from '../utils/queue'
 import { sleep, timestamp } from '../utils/utils'
 import type { ApiConversationItem, ApiConversationWithId, ApiProjectInfo, ConversationListPage, HiddenProjectScan, ProjectConversationList } from '../api'
-import type { ExportStatus } from '../utils/exportHistory'
+import type { ExportStatus, UpdatePeriod } from '../utils/exportHistory'
 import type { SkippedFile } from '../utils/conversationFiles'
 import type { BatchExportResult, ExportFailure, ExportFileProgress, ExportTarget } from '../utils/exportTarget'
 import type { FC } from '../type'
@@ -917,6 +917,8 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
     const deleteAll = useCallback(() => {
         if (disabled || loading || loadingMore) return
         if (!confirm(t('Conversation Delete Alert'))) return
+        setIsExport(false)
+        setFileProgress(null)
         cancelledRef.current = false
         // A cancelled run or a closed dialog can leave the cached list out
         // of date, so the next open loads the list from the start.
@@ -931,6 +933,8 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
     const archiveAll = useCallback(() => {
         if (disabled || loading || loadingMore) return
         if (!confirm(t('Conversation Archive Alert'))) return
+        setIsExport(false)
+        setFileProgress(null)
         cancelledRef.current = false
         // A cancelled run or a closed dialog can leave the cached list out
         // of date, so the next open loads the list from the start.

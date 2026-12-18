@@ -872,6 +872,15 @@ export async function fetchConversation(chatId: string): Promise<ApiConversation
     }
 }
 
+/** Download the conversation API body without JSON decoding or added fields. */
+export async function fetchRawConversation(chatId: string): Promise<Blob> {
+    const url = chatId.startsWith('__share__')
+        ? shareConversationApi(chatId.replace('__share__', ''))
+        : conversationApi(chatId)
+    const response = await fetchApiResponse(url)
+    return response.blob()
+}
+
 export async function fetchProjects(signal?: AbortSignal): Promise<ApiProjectInfo[]> {
     let cursor: number | null = null
     const seen = new Set<number>()

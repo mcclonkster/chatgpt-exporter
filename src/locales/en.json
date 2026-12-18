@@ -79,6 +79,7 @@
   "Canvas Edit Unavailable": "This edit could not be applied to the earlier text, so only the new text is shown.",
   "OpenAI Official Format": "OpenAI Official Format",
   "Raw API response": "Raw API response",
+  "Raw response unavailable for Dot": "Dot conversations use multiple API responses. Choose OpenAI Official Format instead.",
   "Conversation Archive Alert": "Are you sure you want to archive all selected conversations?",
   "Conversation Archived Message": "All selected conversations have been archived. Please refresh the page to see the changes.",
   "Conversation Delete Alert": "Are you sure you want to delete all selected conversations?",

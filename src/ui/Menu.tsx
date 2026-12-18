@@ -235,6 +235,8 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
                     />
                     <MenuItem
                         text={t('Raw API response')}
+                        disabled={isDot}
+                        title={isDot ? t('Raw response unavailable for Dot') : undefined}
                         icon={IconCopy}
                         className="ce-row-full"
                         onClick={onClickRawJSON}
