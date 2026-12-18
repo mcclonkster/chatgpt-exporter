@@ -3,7 +3,7 @@
 // @name:zh-CN         ChatGPT Exporter
 // @name:zh-TW         ChatGPT Exporter
 // @namespace          pionxzh
-// @version            2.44.0
+// @version            2.44.1
 // @author             pionxzh
 // @description        Export ChatGPT conversations with one click — backup & share effortlessly!
 // @description:zh-CN  一键导出 ChatGPT 对话，轻松备份与分享
@@ -10405,6 +10405,7 @@
 		Screenshot: "لقطة شاشة",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "HTML قياسي",
 		JSON: "JSON",
 		Archive: "أرشفة",
 		Save: "حفظ",
@@ -10528,6 +10529,7 @@
 		Screenshot: "Screenshot",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "Standard-HTML",
 		"HTML (Snapshot)": "HTML (Momentaufnahme)",
 		"Rendered reply": "Gerenderte ChatGPT-Antwort",
 		"Rendered HTML card unavailable": "Diese Antwort konnte nicht dargestellt werden. Stattdessen wird der Text angezeigt.",
@@ -10679,6 +10681,7 @@
 		Screenshot: "Screenshot",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "Standard HTML",
 		"HTML (Snapshot)": "HTML (Snapshot)",
 		"Rendered reply": "Rendered ChatGPT reply",
 		"Rendered HTML card unavailable": "This reply could not be rendered. Its text is shown instead.",
@@ -10830,6 +10833,7 @@
 		Screenshot: "Captura",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "HTML estándar",
 		JSON: "JSON",
 		Archive: "Archivo",
 		Save: "Guardar",
@@ -10953,6 +10957,7 @@
 		Screenshot: "Capture",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "HTML standard",
 		JSON: "JSON",
 		Archive: "Archiver",
 		Save: "Enregistrer",
@@ -11076,6 +11081,7 @@
 		Screenshot: "Screenshot",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "HTML standar",
 		JSON: "JSON",
 		Archive: "Arsip",
 		Save: "Simpan",
@@ -11199,6 +11205,7 @@
 		Screenshot: "Screenshot",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "HTML standard",
 		"HTML (Snapshot)": "HTML (istantanea)",
 		"Rendered reply": "Risposta di ChatGPT renderizzata",
 		"Rendered HTML card unavailable": "Impossibile visualizzare la risposta. Viene mostrato il testo.",
@@ -11350,6 +11357,7 @@
 		Screenshot: "キャプチャ",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "標準 HTML",
 		JSON: "JSON",
 		Archive: "アーカイブ",
 		Save: "保存",
@@ -11473,6 +11481,7 @@
 		Screenshot: "스크린샷",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "표준 HTML",
 		"HTML (Snapshot)": "HTML (스냅샷)",
 		"Rendered reply": "렌더링된 ChatGPT 답변",
 		"Rendered HTML card unavailable": "답변을 렌더링할 수 없어 텍스트를 표시합니다.",
@@ -11624,6 +11633,7 @@
 		Screenshot: "Captura de tela",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "HTML padrão",
 		"HTML (Snapshot)": "HTML (captura estática)",
 		"Rendered reply": "Resposta renderizada do ChatGPT",
 		"Rendered HTML card unavailable": "Não foi possível renderizar esta resposta. O texto é exibido no lugar dela.",
@@ -11775,6 +11785,7 @@
 		Screenshot: "Скриншот",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "Стандартный HTML",
 		JSON: "JSON",
 		Archive: "Архивировать",
 		Save: "Сохранить",
@@ -11898,6 +11909,7 @@
 		Screenshot: "Ekran Alıntısı",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "Standart HTML",
 		JSON: "JSON",
 		Archive: "Arşiv",
 		Save: "Kaydet",
@@ -12021,6 +12033,7 @@
 		Screenshot: "截屏",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "标准 HTML",
 		JSON: "JSON",
 		Archive: "归档",
 		Save: "保存",
@@ -12144,6 +12157,7 @@
 		Screenshot: "截圖",
 		Markdown: "Markdown",
 		HTML: "HTML",
+		"Standard HTML": "標準 HTML",
 		JSON: "JSON",
 		Archive: "封存",
 		Save: "保存",
@@ -18260,6 +18274,7 @@
 	function MenuInner({ container }) {
 		const { t } = useTranslation();
 		const [open, setOpen] = h(false);
+		const [htmlOpen, setHtmlOpen] = h(false);
 		const [jsonOpen, setJsonOpen] = h(false);
 		const [exportOpen, setExportOpen] = h(false);
 		const [settingOpen, setSettingOpen] = h(false);
@@ -18275,6 +18290,10 @@
 		const onClickHtml = T$1(() => exportToHtml(format, metaList), [format, metaList]);
 		const onClickInteractiveHtml = T$1(() => exportInteractiveHtml(format, metaList), [format, metaList]);
 		const onClickRenderedHtml = T$1(() => exportToRenderedHtml(format), [format]);
+		const onClickHtmlOptions = T$1(() => {
+			setHtmlOpen(true);
+			return false;
+		}, []);
 		const onClickJSON = T$1(() => {
 			setJsonOpen(true);
 			return false;
@@ -18302,7 +18321,7 @@
 			o(HoverCard, {
 				open,
 				onOpenChange: setOpen,
-				keepMounted: jsonOpen || settingOpen || exportOpen,
+				keepMounted: htmlOpen || jsonOpen || settingOpen || exportOpen,
 				isMobile,
 				width: isMobile ? 316 : 292,
 				trigger: o(MenuItem, {
@@ -18351,7 +18370,7 @@
 						text: t("HTML"),
 						icon: FileCode,
 						className: "ce-row-half",
-						onClick: onClickHtml
+						onClick: onClickHtmlOptions
 					}),
 					o(MenuItem, {
 						text: t("JSON"),
@@ -18359,17 +18378,31 @@
 						className: "ce-row-half",
 						onClick: onClickJSON
 					}),
-					o(MenuItem, {
-						text: t("HTML (Rendered)"),
-						icon: FileCode,
-						className: "ce-row-full",
-						onClick: onClickInteractiveHtml
-					}),
-					o(MenuItem, {
-						text: t("HTML (Snapshot)"),
-						icon: FileCode,
-						className: "ce-row-full",
-						onClick: onClickRenderedHtml
+					o(Dialog, {
+						open: htmlOpen,
+						onOpenChange: setHtmlOpen,
+						title: t("HTML"),
+						style: { width: "320px" },
+						children: [
+							o(MenuItem, {
+								text: t("Standard HTML"),
+								icon: FileCode,
+								className: "ce-row-full",
+								onClick: onClickHtml
+							}),
+							o(MenuItem, {
+								text: t("HTML (Rendered)"),
+								icon: FileCode,
+								className: "ce-row-full",
+								onClick: onClickInteractiveHtml
+							}),
+							o(MenuItem, {
+								text: t("HTML (Snapshot)"),
+								icon: FileCode,
+								className: "ce-row-full",
+								onClick: onClickRenderedHtml
+							})
+						]
 					}),
 					o(Dialog, {
 						open: jsonOpen,

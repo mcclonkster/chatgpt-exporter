@@ -80,6 +80,7 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
     const { t } = useTranslation()
 
     const [open, setOpen] = useState(false)
+    const [htmlOpen, setHtmlOpen] = useState(false)
     const [jsonOpen, setJsonOpen] = useState(false)
     const [exportOpen, setExportOpen] = useState(false)
     const [settingOpen, setSettingOpen] = useState(false)
@@ -109,6 +110,10 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
     const onClickHtml = useCallback(() => exportToHtml(format, metaList), [format, metaList])
     const onClickInteractiveHtml = useCallback(() => exportInteractiveHtml(format, metaList), [format, metaList])
     const onClickRenderedHtml = useCallback(() => exportToRenderedHtml(format), [format])
+    const onClickHtmlOptions = useCallback(() => {
+        setHtmlOpen(true)
+        return false
+    }, [])
     const onClickJSON = useCallback(() => {
         setJsonOpen(true)
         return false
@@ -146,7 +151,7 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
             <HoverCard
                 open={open}
                 onOpenChange={setOpen}
-                keepMounted={jsonOpen || settingOpen || exportOpen}
+                keepMounted={htmlOpen || jsonOpen || settingOpen || exportOpen}
                 isMobile={isMobile}
                 width={isMobile ? 316 : 292}
                 trigger={(
@@ -201,7 +206,7 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
                     text={t('HTML')}
                     icon={FileCode}
                     className="ce-row-half"
-                    onClick={onClickHtml}
+                    onClick={onClickHtmlOptions}
                 />
                 <MenuItem
                     text={t('JSON')}
@@ -209,18 +214,31 @@ function MenuInner({ container }: { container: HTMLDivElement }) {
                     className="ce-row-half"
                     onClick={onClickJSON}
                 />
-                <MenuItem
-                    text={t('HTML (Rendered)')}
-                    icon={FileCode}
-                    className="ce-row-full"
-                    onClick={onClickInteractiveHtml}
-                />
-                <MenuItem
-                    text={t('HTML (Snapshot)')}
-                    icon={FileCode}
-                    className="ce-row-full"
-                    onClick={onClickRenderedHtml}
-                />
+                <Dialog
+                    open={htmlOpen}
+                    onOpenChange={setHtmlOpen}
+                    title={t('HTML')}
+                    style={{ width: '320px' }}
+                >
+                    <MenuItem
+                        text={t('Standard HTML')}
+                        icon={FileCode}
+                        className="ce-row-full"
+                        onClick={onClickHtml}
+                    />
+                    <MenuItem
+                        text={t('HTML (Rendered)')}
+                        icon={FileCode}
+                        className="ce-row-full"
+                        onClick={onClickInteractiveHtml}
+                    />
+                    <MenuItem
+                        text={t('HTML (Snapshot)')}
+                        icon={FileCode}
+                        className="ce-row-full"
+                        onClick={onClickRenderedHtml}
+                    />
+                </Dialog>
                 <Dialog
                     open={jsonOpen}
                     onOpenChange={setJsonOpen}

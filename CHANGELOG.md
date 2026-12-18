@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.44.1 (2026-12-18)
+
+### Changes
+
+* Choose Standard HTML, Rendered HTML, or HTML Snapshot from one HTML popup.
+
 ## [2.44.0](https://github.com/pionxzh/chatgpt-exporter/compare/userscript-v2.43.0...userscript-v2.44.0) (2026-12-13)
 
 
