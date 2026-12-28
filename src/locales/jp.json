@@ -77,6 +77,7 @@
   "No results": "結果なし",
   "Batch progress": "バッチ {{current}}/{{total}}",
   "All conversations": "すべての会話",
+  "Outside projects": "プロジェクト外",
   "Load more conversations": "さらに {{n}} 件読み込む",
   "Export Complete": "エクスポート完了",
   "Export Cancelled": "エクスポートをキャンセルしました",

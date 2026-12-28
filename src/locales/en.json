@@ -116,6 +116,7 @@
   "Stop after this batch": "Stop after this batch",
   "The current batch will finish before stopping": "The current batch will finish before stopping.",
   "All conversations": "All conversations",
+  "Outside projects": "Outside projects",
   "Load more conversations": "Load {{n}} more",
   "Export Complete": "Export complete",
   "Export Cancelled": "Export cancelled",

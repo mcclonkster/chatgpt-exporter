@@ -77,6 +77,7 @@
   "No results": "无结果",
   "Batch progress": "第 {{current}}/{{total}} 批",
   "All conversations": "全部对话",
+  "Outside projects": "项目之外",
   "Load more conversations": "再加载 {{n}} 条",
   "Export Complete": "导出完成",
   "Export Cancelled": "已取消导出",

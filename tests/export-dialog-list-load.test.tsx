@@ -289,6 +289,41 @@ describe('export All conversation-list load', () => {
         expect(projectInventories).toHaveLength(1)
     })
 
+    it('shows only chats outside projects and loads past a project-only page', async () => {
+        const projectId = 'g-p-project'
+        const inProject = (id: string) => ({ ...item(id), gizmo_id: projectId })
+        const rows = [
+            { ...item('ordinary chat'), gizmo_id: null },
+            { ...item('custom GPT chat'), gizmo_id: 'g-custom' },
+            ...Array.from({ length: 298 }, (_, i) => inProject(`project chat ${i}`)),
+            item('older ordinary chat'),
+        ]
+        const listPage: PageSource = async (url) => {
+            const offset = Number(url.searchParams.get('offset'))
+            const limit = Number(url.searchParams.get('limit'))
+            return page(rows.slice(offset, offset + limit), rows.length)
+        }
+        stubApi({
+            list: Array.from({ length: 6 }, () => listPage),
+            projects: [project(projectId, 'My project')],
+            projectList: [page([rows[2]])],
+        })
+
+        await openDialog()
+        expect(conversationTitles()).toContain('project chat 0')
+        await checkFirstConversation()
+
+        const options = Array.from(projectSelect().options)
+        expect(options.map(option => option.text)).toEqual(['All conversations', 'Outside projects', 'My project'])
+        await chooseProject(options[1].value)
+        expect(conversationTitles()).toEqual(['ordinary chat', 'custom GPT chat'])
+        expect(counter()).toBe('0 / 2')
+
+        await act(async () => button('Load 100 more').click())
+        await flush()
+        expect(conversationTitles()).toEqual(['ordinary chat', 'custom GPT chat', 'older ordinary chat'])
+    })
+
     it('resumes a project list with the server cursor and correct page size', async () => {
         const first = Array.from({ length: 200 }, (_, i) => item(`p${i}`))
         const projectPages = Array.from({ length: 4 }, (_, i) => json({

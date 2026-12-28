@@ -184,10 +184,17 @@ function describeListLoadError(error: unknown): string {
 // ProjectSelect component
 // ---------------------------------------------------------------------------
 
+const OUTSIDE_PROJECTS = 'outside-projects'
+
+function isOutsideProject({ gizmo_id }: ApiConversationItem) {
+    // ChatGPT uses g-p- IDs for projects; custom GPTs also have a gizmo_id.
+    return !gizmo_id?.startsWith('g-p-')
+}
+
 interface ProjectSelectProps {
     projects: ApiProjectInfo[]
     selected: string | null
-    setSelected: (projectId: string | null) => void
+    setSelected: (scope: string | null) => void
     disabled: boolean
     loading: boolean
 }
@@ -201,6 +208,7 @@ const ProjectSelect: FC<ProjectSelectProps> = ({ projects, selected, setSelected
             <div className="ce-hstack">
                 {loading && <IconLoading className="ce-icon-sm" />}
                 <select
+                    aria-label={t('Select Project')}
                     disabled={disabled}
                     className="ce-select"
                     value={selected ?? ''}
@@ -210,6 +218,7 @@ const ProjectSelect: FC<ProjectSelectProps> = ({ projects, selected, setSelected
                     }}
                 >
                     <option value="">{t('All conversations')}</option>
+                    <option value={OUTSIDE_PROJECTS}>{t('Outside projects')}</option>
                     {projects.map(project => (
                         <option key={project.id} value={project.id}>{project.display.name}</option>
                     ))}
@@ -498,17 +507,20 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
     const [localConversations, setLocalConversations] = useState<ApiConversationWithId[]>([])
     // Project chats the main list leaves out, such as those of pinned projects
     const [hiddenConversations, setHiddenConversations] = useState<ApiConversationItem[]>([])
+    const [projectScope, setProjectScope] = useState<string | null>(null)
+    const outsideProjects = projectScope === OUTSIDE_PROJECTS
+    const selectedProjectId = outsideProjects ? null : projectScope
     const allApiConversations = useMemo(() => {
+        if (outsideProjects) return apiConversations.filter(isOutsideProject)
         if (hiddenConversations.length === 0) return apiConversations
         const ids = new Set(apiConversations.map(c => c.id))
         return [...apiConversations, ...hiddenConversations.filter(c => !ids.has(c.id))]
-    }, [apiConversations, hiddenConversations])
+    }, [apiConversations, hiddenConversations, outsideProjects])
     const conversations = exportSource === 'API' ? allApiConversations : localConversations
 
     const [isExport, setIsExport] = useState(false)
     const [fileProgress, setFileProgress] = useState<ExportFileProgress | null>(null)
     const [projects, setProjects] = useState<ApiProjectInfo[]>([])
-    const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
     const [projectsLoading, setProjectsLoading] = useState(false)
     const projectsRequestRef = useRef<Promise<ApiProjectInfo[]> | null>(null)
     const selectedProject = projects.find(p => p.id === selectedProjectId) ?? null
@@ -1046,7 +1058,7 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
                 const byId = new Map(items.map(item => [item.id, item]))
                 setSelected(previous => previous.flatMap(({ id }) => {
                     const refreshedItem = byId.get(id)
-                    return refreshedItem ? [refreshedItem] : []
+                    return refreshedItem && (!outsideProjects || isOutsideProject(refreshedItem)) ? [refreshedItem] : []
                 }))
             }
             else {
@@ -1065,7 +1077,7 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
 
             if (project !== null) return
             if (!cache || listCache === cache) listCache = { limit: exportAllLimit, items, hasMore }
-            await loadHiddenProjects(items, exportAllLimit, signal)
+            if (!outsideProjects) await loadHiddenProjects(items, exportAllLimit, signal)
         }
 
         void load()
@@ -1076,7 +1088,7 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
             })
             .finally(() => { if (alive()) setLoading(false) })
         return () => controller.abort()
-    }, [exportAllLimit, selectedProjectId, listRevision, loadHiddenProjects])
+    }, [exportAllLimit, selectedProjectId, outsideProjects, listRevision, loadHiddenProjects])
 
     const loadMore = useCallback(async () => {
         const signal = listAbortRef.current?.signal
@@ -1094,16 +1106,32 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
             }
 
             const loadedIds = new Set(apiConversations.map(c => c.id))
-            const page = await fetchConversationListPage(project, loadedIds, EXPORT_OPERATION_BATCH, signal)
-            if (!alive()) return
-            const items = [...apiConversations, ...page.items]
-            setApiConversations(items)
-            setHasMore(page.hasMore)
-            if (page.error) throw page.error
-            if (project !== null) return
-            listCache = { limit: exportAllLimit, items, hasMore: page.hasMore }
+            const added: ApiConversationItem[] = []
+            let items = apiConversations
+            let more: boolean = hasMore
+            try {
+                do {
+                    const page = await fetchConversationListPage(project, loadedIds, EXPORT_OPERATION_BATCH, signal)
+                    if (!alive()) return
+                    added.push(...page.items)
+                    more = page.hasMore
+                    if (page.error) throw page.error
+                    if (!outsideProjects || page.items.some(isOutsideProject)) break
+                } while (more)
+            }
+            finally {
+                if (alive()) {
+                    // Keep the full main list so pagination counts project rows too.
+                    if (added.length) items = [...apiConversations, ...added]
+                    setApiConversations(items)
+                    setHasMore(more)
+                    if (project === null) listCache = { limit: exportAllLimit, items, hasMore: more }
+                }
+            }
             // A failed initial main page may have prevented the first project scan.
-            if (!hiddenProjectScanRef.current) await loadHiddenProjects(items, exportAllLimit, signal)
+            if (project === null && !outsideProjects && !hiddenProjectScanRef.current) {
+                await loadHiddenProjects(items, exportAllLimit, signal)
+            }
         }
         catch (err) {
             if (alive()) {
@@ -1115,7 +1143,7 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
             if (loadMoreRequestRef.current === signal) loadMoreRequestRef.current = null
             if (alive()) setLoadingMore(false)
         }
-    }, [apiConversations, exportAllLimit, hasMore, hasMoreHidden, loadHiddenProjects])
+    }, [apiConversations, exportAllLimit, hasMore, hasMoreHidden, loadHiddenProjects, outsideProjects])
 
     const totalBatches = Math.ceil(selected.length / EXPORT_OPERATION_BATCH) || 1
     const stageLabel = fileProgress
@@ -1211,8 +1239,11 @@ const DialogContent: FC<DialogContentProps> = ({ format, onClose }) => {
             {exportSource === 'API' && (
                 <ProjectSelect
                     projects={projects}
-                    selected={selectedProjectId}
-                    setSelected={setSelectedProjectId}
+                    selected={projectScope}
+                    setSelected={(scope) => {
+                        setSelected([])
+                        setProjectScope(scope)
+                    }}
                     disabled={processing}
                     loading={projectsLoading}
                 />

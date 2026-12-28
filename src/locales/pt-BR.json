@@ -116,6 +116,7 @@
   "Stop after this batch": "Parar após este lote",
   "The current batch will finish before stopping": "O lote atual será concluído antes de parar.",
   "All conversations": "Todas as conversas",
+  "Outside projects": "Fora dos projetos",
   "Load more conversations": "Carregar mais {{n}}",
   "Export Complete": "Exportação concluída",
   "Export Cancelled": "Exportação cancelada",

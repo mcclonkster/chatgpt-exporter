@@ -116,6 +116,7 @@
   "Stop after this batch": "Interrompi dopo questo gruppo",
   "The current batch will finish before stopping": "Il gruppo corrente verrà completato prima di interrompere.",
   "All conversations": "Tutte le conversazioni",
+  "Outside projects": "Fuori dai progetti",
   "Load more conversations": "Caricane altre {{n}}",
   "Export Complete": "Esportazione completata",
   "Export Cancelled": "Esportazione annullata",

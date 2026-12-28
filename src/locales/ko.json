@@ -116,6 +116,7 @@
   "Stop after this batch": "이 묶음 후 중지",
   "The current batch will finish before stopping": "현재 묶음을 완료한 후 중지합니다.",
   "All conversations": "모든 대화",
+  "Outside projects": "프로젝트 외부",
   "Load more conversations": "{{n}}개 더 불러오기",
   "Export Complete": "내보내기 완료",
   "Export Cancelled": "내보내기 취소됨",

@@ -65,7 +65,7 @@ Under an answer, click the clipboard icon beside ChatGPT’s Copy button. Choose
 
 In a saved chat, **Save as JSON…** in the same menu asks before fetching the entire conversation from ChatGPT, then downloads only the matching assistant message records, including available widget data. Cancel to avoid the request. The file can contain private metadata. The optional message timestamp setting can independently load the conversation, even if you never use these actions.
 
-Use **Export All** to export many conversations at once.
+Use **Export All** to export many conversations at once. In **Select Project**, choose **Outside projects** to show only chats that aren't in a ChatGPT project, including chats with custom GPTs. This filter applies to chats loaded from ChatGPT, not to imported JSON files.
 
 In **Export All → Select...**, choose **Updated Today**, **Updated Yesterday**, or **Updated This Week** to select conversations by their update date, regardless of previous exports. Today and yesterday use your local calendar days; this week means the rolling last seven days. These actions replace the selection within the currently loaded, search-filtered list; they do not export automatically.
 

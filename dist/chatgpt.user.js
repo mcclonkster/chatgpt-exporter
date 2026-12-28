@@ -3,7 +3,7 @@
 // @name:zh-CN         ChatGPT Exporter
 // @name:zh-TW         ChatGPT Exporter
 // @namespace          pionxzh
-// @version            2.44.4
+// @version            2.44.5
 // @author             pionxzh
 // @description        Export ChatGPT conversations with one click — backup & share effortlessly!
 // @description:zh-CN  一键导出 ChatGPT 对话，轻松备份与分享
@@ -10474,6 +10474,7 @@
 		"No results": "لا توجد نتائج",
 		"Batch progress": "الدفعة {{current}} من {{total}}",
 		"All conversations": "جميع المحادثات",
+		"Outside projects": "خارج المشاريع",
 		"Load more conversations": "تحميل {{n}} أخرى",
 		"Export Complete": "تم التصدير",
 		"Export Cancelled": "أُلغي التصدير",
@@ -10637,6 +10638,7 @@
 		"Stop after this batch": "Nach diesem Stapel stoppen",
 		"The current batch will finish before stopping": "Der aktuelle Stapel wird vor dem Stopp abgeschlossen.",
 		"All conversations": "Alle Unterhaltungen",
+		"Outside projects": "Außerhalb von Projekten",
 		"Load more conversations": "{{n}} weitere laden",
 		"Export Complete": "Export abgeschlossen",
 		"Export Cancelled": "Export abgebrochen",
@@ -10800,6 +10802,7 @@
 		"Stop after this batch": "Stop after this batch",
 		"The current batch will finish before stopping": "The current batch will finish before stopping.",
 		"All conversations": "All conversations",
+		"Outside projects": "Outside projects",
 		"Load more conversations": "Load {{n}} more",
 		"Export Complete": "Export complete",
 		"Export Cancelled": "Export cancelled",
@@ -10924,6 +10927,7 @@
 		"No results": "Sin resultados",
 		"Batch progress": "Lote {{current}}/{{total}}",
 		"All conversations": "Todas las conversaciones",
+		"Outside projects": "Fuera de proyectos",
 		"Load more conversations": "Cargar {{n}} más",
 		"Export Complete": "Exportación completada",
 		"Export Cancelled": "Exportación cancelada",
@@ -11048,6 +11052,7 @@
 		"No results": "Aucun résultat",
 		"Batch progress": "Lot {{current}}/{{total}}",
 		"All conversations": "Toutes les conversations",
+		"Outside projects": "Hors projets",
 		"Load more conversations": "Charger {{n}} de plus",
 		"Export Complete": "Export terminé",
 		"Export Cancelled": "Export annulé",
@@ -11172,6 +11177,7 @@
 		"No results": "Tidak ada hasil",
 		"Batch progress": "Kelompok {{current}}/{{total}}",
 		"All conversations": "Semua percakapan",
+		"Outside projects": "Di luar proyek",
 		"Load more conversations": "Muat {{n}} lagi",
 		"Export Complete": "Ekspor selesai",
 		"Export Cancelled": "Ekspor dibatalkan",
@@ -11335,6 +11341,7 @@
 		"Stop after this batch": "Interrompi dopo questo gruppo",
 		"The current batch will finish before stopping": "Il gruppo corrente verrà completato prima di interrompere.",
 		"All conversations": "Tutte le conversazioni",
+		"Outside projects": "Fuori dai progetti",
 		"Load more conversations": "Caricane altre {{n}}",
 		"Export Complete": "Esportazione completata",
 		"Export Cancelled": "Esportazione annullata",
@@ -11459,6 +11466,7 @@
 		"No results": "結果なし",
 		"Batch progress": "バッチ {{current}}/{{total}}",
 		"All conversations": "すべての会話",
+		"Outside projects": "プロジェクト外",
 		"Load more conversations": "さらに {{n}} 件読み込む",
 		"Export Complete": "エクスポート完了",
 		"Export Cancelled": "エクスポートをキャンセルしました",
@@ -11622,6 +11630,7 @@
 		"Stop after this batch": "이 묶음 후 중지",
 		"The current batch will finish before stopping": "현재 묶음을 완료한 후 중지합니다.",
 		"All conversations": "모든 대화",
+		"Outside projects": "프로젝트 외부",
 		"Load more conversations": "{{n}}개 더 불러오기",
 		"Export Complete": "내보내기 완료",
 		"Export Cancelled": "내보내기 취소됨",
@@ -11785,6 +11794,7 @@
 		"Stop after this batch": "Parar após este lote",
 		"The current batch will finish before stopping": "O lote atual será concluído antes de parar.",
 		"All conversations": "Todas as conversas",
+		"Outside projects": "Fora dos projetos",
 		"Load more conversations": "Carregar mais {{n}}",
 		"Export Complete": "Exportação concluída",
 		"Export Cancelled": "Exportação cancelada",
@@ -11909,6 +11919,7 @@
 		"No results": "Нет результатов",
 		"Batch progress": "Партия {{current}}/{{total}}",
 		"All conversations": "Все разговоры",
+		"Outside projects": "Вне проектов",
 		"Load more conversations": "Загрузить ещё {{n}}",
 		"Export Complete": "Экспорт завершён",
 		"Export Cancelled": "Экспорт отменён",
@@ -12033,6 +12044,7 @@
 		"No results": "Sonuç yok",
 		"Batch progress": "Grup {{current}}/{{total}}",
 		"All conversations": "Tüm konuşmalar",
+		"Outside projects": "Proje dışı",
 		"Load more conversations": "{{n}} tane daha yükle",
 		"Export Complete": "Dışa aktarma tamamlandı",
 		"Export Cancelled": "Dışa aktarma iptal edildi",
@@ -12157,6 +12169,7 @@
 		"No results": "无结果",
 		"Batch progress": "第 {{current}}/{{total}} 批",
 		"All conversations": "全部对话",
+		"Outside projects": "项目之外",
 		"Load more conversations": "再加载 {{n}} 条",
 		"Export Complete": "导出完成",
 		"Export Cancelled": "已取消导出",
@@ -12281,6 +12294,7 @@
 		"No results": "無結果",
 		"Batch progress": "第 {{current}}/{{total}} 批",
 		"All conversations": "全部對話",
+		"Outside projects": "專案之外",
 		"Load more conversations": "再載入 {{n}} 筆",
 		"Export Complete": "匯出完成",
 		"Export Cancelled": "已取消匯出",
@@ -16340,6 +16354,10 @@
 		if (error instanceof RateLimitError) return error.retryAfterFromServer ? i18n.t("List Rate Limited Wait", { n: Math.ceil(error.retryAfterMs / 1e3) }) : i18n.t("List Rate Limited");
 		return i18n.t("List Load Failed");
 	}
+	var OUTSIDE_PROJECTS = "outside-projects";
+	function isOutsideProject({ gizmo_id }) {
+		return !gizmo_id?.startsWith("g-p-");
+	}
 	var ProjectSelect = ({ projects, selected, setSelected, disabled, loading }) => {
 		const { t } = useTranslation();
 		return o("div", {
@@ -16347,19 +16365,27 @@
 			children: [t("Select Project"), o("div", {
 				className: "ce-hstack",
 				children: [loading && o(IconLoading, { className: "ce-icon-sm" }), o("select", {
+					"aria-label": t("Select Project"),
 					disabled,
 					className: "ce-select",
 					value: selected ?? "",
 					onChange: (e) => {
 						setSelected(e.currentTarget.value || null);
 					},
-					children: [o("option", {
-						value: "",
-						children: t("All conversations")
-					}), projects.map((project) => o("option", {
-						value: project.id,
-						children: project.display.name
-					}, project.id))]
+					children: [
+						o("option", {
+							value: "",
+							children: t("All conversations")
+						}),
+						o("option", {
+							value: OUTSIDE_PROJECTS,
+							children: t("Outside projects")
+						}),
+						projects.map((project) => o("option", {
+							value: project.id,
+							children: project.display.name
+						}, project.id))
+					]
 				})]
 			})]
 		});
@@ -16664,16 +16690,23 @@
 		const [apiConversations, setApiConversations] = h([]);
 		const [localConversations, setLocalConversations] = h([]);
 		const [hiddenConversations, setHiddenConversations] = h([]);
+		const [projectScope, setProjectScope] = h(null);
+		const outsideProjects = projectScope === OUTSIDE_PROJECTS;
+		const selectedProjectId = outsideProjects ? null : projectScope;
 		const allApiConversations = F$1(() => {
+			if (outsideProjects) return apiConversations.filter(isOutsideProject);
 			if (hiddenConversations.length === 0) return apiConversations;
 			const ids = new Set(apiConversations.map((c) => c.id));
 			return [...apiConversations, ...hiddenConversations.filter((c) => !ids.has(c.id))];
-		}, [apiConversations, hiddenConversations]);
+		}, [
+			apiConversations,
+			hiddenConversations,
+			outsideProjects
+		]);
 		const conversations = exportSource === "API" ? allApiConversations : localConversations;
 		const [isExport, setIsExport] = h(false);
 		const [fileProgress, setFileProgress] = h(null);
 		const [projects, setProjects] = h([]);
-		const [selectedProjectId, setSelectedProjectId] = h(null);
 		const [projectsLoading, setProjectsLoading] = h(false);
 		const projectsRequestRef = _$1(null);
 		const selectedProject = projects.find((p) => p.id === selectedProjectId) ?? null;
@@ -17225,7 +17258,7 @@
 					const byId = new Map(items.map((item) => [item.id, item]));
 					setSelected((previous) => previous.flatMap(({ id }) => {
 						const refreshedItem = byId.get(id);
-						return refreshedItem ? [refreshedItem] : [];
+						return refreshedItem && (!outsideProjects || isOutsideProject(refreshedItem)) ? [refreshedItem] : [];
 					}));
 				} else {
 					const loadedIds = new Set();
@@ -17246,7 +17279,7 @@
 					items,
 					hasMore
 				};
-				await loadHiddenProjects(items, exportAllLimit, signal);
+				if (!outsideProjects) await loadHiddenProjects(items, exportAllLimit, signal);
 			};
 			load().catch((err) => {
 				if (!alive()) return;
@@ -17259,6 +17292,7 @@
 		}, [
 			exportAllLimit,
 			selectedProjectId,
+			outsideProjects,
 			listRevision,
 			loadHiddenProjects
 		]);
@@ -17276,19 +17310,32 @@
 					await loadHiddenProjects(apiConversations, 100, signal);
 					return;
 				}
-				const page = await fetchConversationListPage(project, new Set(apiConversations.map((c) => c.id)), 100, signal);
-				if (!alive()) return;
-				const items = [...apiConversations, ...page.items];
-				setApiConversations(items);
-				setHasMore(page.hasMore);
-				if (page.error) throw page.error;
-				if (project !== null) return;
-				listCache = {
-					limit: exportAllLimit,
-					items,
-					hasMore: page.hasMore
-				};
-				if (!hiddenProjectScanRef.current) await loadHiddenProjects(items, exportAllLimit, signal);
+				const loadedIds = new Set(apiConversations.map((c) => c.id));
+				const added = [];
+				let items = apiConversations;
+				let more = hasMore;
+				try {
+					do {
+						const page = await fetchConversationListPage(project, loadedIds, 100, signal);
+						if (!alive()) return;
+						added.push(...page.items);
+						more = page.hasMore;
+						if (page.error) throw page.error;
+						if (!outsideProjects || page.items.some(isOutsideProject)) break;
+					} while (more);
+				} finally {
+					if (alive()) {
+						if (added.length) items = [...apiConversations, ...added];
+						setApiConversations(items);
+						setHasMore(more);
+						if (project === null) listCache = {
+							limit: exportAllLimit,
+							items,
+							hasMore: more
+						};
+					}
+				}
+				if (project === null && !outsideProjects && !hiddenProjectScanRef.current) await loadHiddenProjects(items, exportAllLimit, signal);
 			} catch (err) {
 				if (alive()) {
 					console.error("Error loading more conversations:", err);
@@ -17303,7 +17350,8 @@
 			exportAllLimit,
 			hasMore,
 			hasMoreHidden,
-			loadHiddenProjects
+			loadHiddenProjects,
+			outsideProjects
 		]);
 		const totalBatches = Math.ceil(selected.length / 100) || 1;
 		const stageLabel = fileProgress ? describeFileProgress(fileProgress, exportType, t) : isExport ? t("Fetching conversations") : progress.currentName;
@@ -17382,8 +17430,11 @@
 			}),
 			exportSource === "API" && o(ProjectSelect, {
 				projects,
-				selected: selectedProjectId,
-				setSelected: setSelectedProjectId,
+				selected: projectScope,
+				setSelected: (scope) => {
+					setSelected([]);
+					setProjectScope(scope);
+				},
 				disabled: processing,
 				loading: projectsLoading
 			}),

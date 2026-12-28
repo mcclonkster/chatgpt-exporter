@@ -77,6 +77,7 @@
   "No results": "Sonuç yok",
   "Batch progress": "Grup {{current}}/{{total}}",
   "All conversations": "Tüm konuşmalar",
+  "Outside projects": "Proje dışı",
   "Load more conversations": "{{n}} tane daha yükle",
   "Export Complete": "Dışa aktarma tamamlandı",
   "Export Cancelled": "Dışa aktarma iptal edildi",

@@ -77,6 +77,7 @@
   "No results": "Aucun résultat",
   "Batch progress": "Lot {{current}}/{{total}}",
   "All conversations": "Toutes les conversations",
+  "Outside projects": "Hors projets",
   "Load more conversations": "Charger {{n}} de plus",
   "Export Complete": "Export terminé",
   "Export Cancelled": "Export annulé",
